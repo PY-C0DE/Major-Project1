@@ -38,6 +38,7 @@ export const users = pgTable('users', {
     regimeShifts: boolean;
     driftWarnings: boolean;
     marketOpenSummary: boolean;
+    muteSoundAlerts?: boolean;
   }>()
 });
 

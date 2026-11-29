@@ -1050,9 +1050,12 @@ export interface AlertRule {
     | 'sentiment_shift'
     | 'var_exceeded'
     | 'volatility_spike'
-    | 'rsi_cross';
+    | 'rsi_cross'
+    | 'mean_reversion';
   threshold?: number;
   percentChangeThreshold?: number;
+  maLookbackDays?: number;
+  maDeviationPct?: number;
   direction?: 'above' | 'below';
   basePrice?: number;
   label: string;
@@ -1107,6 +1110,7 @@ export interface UserProfile {
     regimeShifts: boolean;
     driftWarnings: boolean;
     marketOpenSummary: boolean;
+    muteSoundAlerts?: boolean;
   };
 }
 

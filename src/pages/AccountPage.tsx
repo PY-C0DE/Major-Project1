@@ -38,7 +38,9 @@ import {
   RefreshCw,
   BookmarkCheck,
   Eye,
-  EyeOff
+  EyeOff,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -49,6 +51,12 @@ import { AvatarModal } from '../components/AvatarModal';
 import { SYSTEM_AVATARS } from '../assets/avatars';
 import { auth } from '../lib/firebase';
 import avatarImg from '../assets/images/avatar_lead_quant_1791318574843.jpg';
+import {
+  readAlertSoundPreferences,
+  setGlobalSoundMuted,
+  subscribeAlertSoundPreferences,
+  unlockAlertAudioContext
+} from '../utils/alertNotifications';
 
 interface AccountPageProps {
   onNavigateLegal?: (doc: 'terms' | 'privacy') => void;
@@ -92,11 +100,19 @@ export const AccountPage: React.FC<AccountPageProps> = ({ onNavigateLegal }) => 
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(user?.twoFactorEnabled ?? true);
 
   // Form State: Notifications
+  const [muteSoundAlerts, setMuteSoundAlerts] = useState<boolean>(() => {
+    if (user?.notifications?.muteSoundAlerts !== undefined) {
+      return user.notifications.muteSoundAlerts;
+    }
+    return !readAlertSoundPreferences().soundEnabled;
+  });
+
   const [notifications, setNotifications] = useState({
     emailAlerts: user?.notifications?.emailAlerts ?? true,
     regimeShifts: user?.notifications?.regimeShifts ?? true,
     driftWarnings: user?.notifications?.driftWarnings ?? true,
-    marketOpenSummary: user?.notifications?.marketOpenSummary ?? false
+    marketOpenSummary: user?.notifications?.marketOpenSummary ?? false,
+    muteSoundAlerts: user?.notifications?.muteSoundAlerts ?? !readAlertSoundPreferences().soundEnabled
   });
 
   // History & Metrics State
@@ -138,8 +154,36 @@ export const AccountPage: React.FC<AccountPageProps> = ({ onNavigateLegal }) => 
       if (user.defaultExchange) setExchange(user.defaultExchange);
       if (user.confidenceLevel) setConfidenceLevel(user.confidenceLevel);
       if (user.twoFactorEnabled !== undefined) setTwoFactorEnabled(user.twoFactorEnabled);
+      if (user.notifications) {
+        const resolvedMuted =
+          user.notifications.muteSoundAlerts !== undefined
+            ? user.notifications.muteSoundAlerts
+            : !readAlertSoundPreferences().soundEnabled;
+        setNotifications({
+          emailAlerts: user.notifications.emailAlerts ?? true,
+          regimeShifts: user.notifications.regimeShifts ?? true,
+          driftWarnings: user.notifications.driftWarnings ?? true,
+          marketOpenSummary: user.notifications.marketOpenSummary ?? false,
+          muteSoundAlerts: resolvedMuted
+        });
+        setMuteSoundAlerts(resolvedMuted);
+        if (user.notifications.muteSoundAlerts !== undefined) {
+          const currentlyMuted = !readAlertSoundPreferences().soundEnabled;
+          if (currentlyMuted !== user.notifications.muteSoundAlerts) {
+            setGlobalSoundMuted(user.notifications.muteSoundAlerts);
+          }
+        }
+      }
     }
   }, [user]);
+
+  useEffect(() => {
+    return subscribeAlertSoundPreferences((prefs) => {
+      const nextMuted = !prefs.soundEnabled;
+      setMuteSoundAlerts(nextMuted);
+      setNotifications((prev) => ({ ...prev, muteSoundAlerts: nextMuted }));
+    });
+  }, []);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -210,9 +254,32 @@ export const AccountPage: React.FC<AccountPageProps> = ({ onNavigateLegal }) => 
     showToast(`Two-Factor Authentication (2FA) is now ${nextState ? 'Enabled' : 'Disabled'}.`);
   };
 
+  const handleToggleMuteSoundAlerts = async () => {
+    const nextMuted = !muteSoundAlerts;
+    setMuteSoundAlerts(nextMuted);
+    setGlobalSoundMuted(nextMuted);
+    if (!nextMuted) {
+      await unlockAlertAudioContext();
+    }
+    const nextNotifications = {
+      ...notifications,
+      muteSoundAlerts: nextMuted
+    };
+    setNotifications(nextNotifications);
+    updateProfile({ notifications: nextNotifications });
+    showToast(
+      nextMuted
+        ? 'Sound alerts muted globally across all alert monitors.'
+        : 'Audible sound alerts enabled globally.'
+    );
+  };
+
   const handleSaveNotifications = (e: React.FormEvent) => {
     e.preventDefault();
-    updateProfile({ notifications });
+    const nextNotifications = { ...notifications, muteSoundAlerts };
+    setNotifications(nextNotifications);
+    setGlobalSoundMuted(muteSoundAlerts);
+    updateProfile({ notifications: nextNotifications });
     showToast('Notification & alarm preferences saved.');
   };
 
@@ -407,8 +474,26 @@ export const AccountPage: React.FC<AccountPageProps> = ({ onNavigateLegal }) => 
             </div>
           </div>
 
-          {/* Quick Sign Out Action */}
-          <div className="flex items-center gap-2.5">
+          {/* Quick Sound Mute & Sign Out Actions */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={muteSoundAlerts}
+              aria-label="Mute Sound Alerts"
+              onClick={handleToggleMuteSoundAlerts}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition-colors border cursor-pointer ${
+                muteSoundAlerts
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                  : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15'
+              }`}
+            >
+              {muteSoundAlerts ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              <span>Mute Sound Alerts</span>
+              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-white/70 dark:bg-slate-950/60">
+                {muteSoundAlerts ? 'ON' : 'OFF'}
+              </span>
+            </button>
             <button
               onClick={logout}
               className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/40 text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-semibold flex items-center gap-2 transition-colors border border-slate-200 dark:border-slate-700 cursor-pointer"
@@ -1097,6 +1182,51 @@ export const AccountPage: React.FC<AccountPageProps> = ({ onNavigateLegal }) => 
 
             <div className="space-y-3.5 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               <div className="pt-2 flex items-center justify-between gap-4">
+                <div className="flex items-start gap-2.5">
+                  <div className={`p-2 rounded-lg border shrink-0 mt-0.5 ${
+                    muteSoundAlerts
+                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-600 dark:text-amber-400'
+                      : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-400'
+                  }`}>
+                    {muteSoundAlerts ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </div>
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>Mute Sound Alerts</span>
+                      <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${
+                        muteSoundAlerts
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      }`}>
+                        {muteSoundAlerts ? 'Muted' : 'Audible Active'}
+                      </span>
+                    </div>
+                    <p className="text-slate-500 dark:text-slate-400 text-[11px] mt-0.5">
+                      Globally mute or enable audible browser chimes for all triggered price, RSI, and risk alerts.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={muteSoundAlerts}
+                  aria-label="Mute Sound Alerts"
+                  onClick={handleToggleMuteSoundAlerts}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                    muteSoundAlerts
+                      ? 'bg-amber-500 border-amber-400'
+                      : 'bg-slate-200 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                      muteSoundAlerts ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="pt-3.5 flex items-center justify-between gap-4">
                 <div>
                   <div className="font-bold text-slate-900 dark:text-white">
                     Rule-Based Regime Shift Transition Alarms

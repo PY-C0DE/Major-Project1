@@ -42,42 +42,56 @@ import {
   Volume2,
   VolumeX,
   RefreshCw,
-  BellRing
+  BellRing,
+  Bookmark,
+  BookmarkPlus,
+  Sparkles
 } from 'lucide-react';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { AlertRule, StockQuote } from '../types';
 import { DisclaimerBanner } from '../components/DisclaimerBanner';
 import { CompanySearchCombobox } from '../components/CompanySearchCombobox';
 import {
+  acknowledgeAllTriggeredAlerts,
+  acknowledgeTriggeredAlert,
   AlertSoundPreferences,
   AlertSoundTone,
   BrowserNotificationPermissionState,
+  canToggleAlertRules,
+  clearTriggeredAlertHistory,
+  countTriggeredToday,
+  countUnacknowledgedTriggeredAlerts,
   dispatchBrowserNotification,
+  evaluateMeanReversionTrigger,
   evaluatePriceAlertTrigger,
   getBrowserNotificationPermission,
+  isMeanReversionAlertRule,
   isPriceAlertRule,
   playAlertSound,
   readAlertSoundPreferences,
+  readTriggeredAlertHistory,
+  recordTriggeredAlert,
   requestBrowserNotificationPermission,
+  shouldTriggerWithCooldown,
+  subscribeAlertSoundPreferences,
+  subscribeTriggeredAlertHistory,
+  TriggeredAlertEvent,
   unlockAlertAudioContext,
   writeAlertSoundPreferences
 } from '../utils/alertNotifications';
+import {
+  AlertTemplate,
+  AlertTemplateCategory,
+  buildAlertPayloadFromTemplate,
+  deleteCustomAlertTemplate,
+  readAlertTemplates,
+  saveCustomAlertTemplate,
+  subscribeAlertTemplates
+} from '../utils/alertTemplates';
 
 type FilterCategory = 'ALL' | 'RSI' | 'RISK' | 'PRICE' | 'MODEL';
 
-interface TriggeredAlertEvent {
-  id: string;
-  alertId: string;
-  ticker: string;
-  message: string;
-  severity: 'Warning' | 'High Risk' | 'Critical Tail Risk';
-  triggeredAt: string;
-  soundPlayed: boolean;
-  desktopNotified: boolean;
-  isSimulation?: boolean;
-}
-
-const ALERT_RETRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
 const LIVE_PRICE_POLL_INTERVAL_MS = 30 * 1000;
 
 export const AlertsPage: React.FC = () => {
@@ -95,27 +109,50 @@ export const AlertsPage: React.FC = () => {
     audioBlocked?: boolean;
   } | null>(null);
 
+  const { user, updateProfile } = useAuth();
+
   // Audible & Browser Notification Preferences + Live Surveillance State
-  const [soundPrefs, setSoundPrefs] = useState<AlertSoundPreferences>(() => readAlertSoundPreferences());
+  const [soundPrefs, setSoundPrefs] = useState<AlertSoundPreferences>(() => {
+    const stored = readAlertSoundPreferences();
+    if (user?.notifications?.muteSoundAlerts !== undefined) {
+      return { ...stored, soundEnabled: !user.notifications.muteSoundAlerts };
+    }
+    return stored;
+  });
   const [notificationPermission, setNotificationPermission] = useState<BrowserNotificationPermissionState>(() =>
     getBrowserNotificationPermission()
   );
+  const alertsToggleUnlocked = canToggleAlertRules(notificationPermission);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [checkingPrices, setCheckingPrices] = useState(false);
   const [lastPriceCheckAt, setLastPriceCheckAt] = useState<string | null>(null);
   const [liveQuotesByTicker, setLiveQuotesByTicker] = useState<Record<string, StockQuote>>({});
-  const [triggeredHistory, setTriggeredHistory] = useState<TriggeredAlertEvent[]>([]);
-  const triggeredCooldownRef = useRef<Map<string, number>>(new Map());
+  const [liveSmaByKey, setLiveSmaByKey] = useState<
+    Record<string, { sma: number; deviationPct: number; lookback: number }>
+  >({});
+  const [triggeredHistory, setTriggeredHistory] = useState<TriggeredAlertEvent[]>(() => readTriggeredAlertHistory());
+  const [alertTemplates, setAlertTemplates] = useState<AlertTemplate[]>(() => readAlertTemplates());
+  const [templateTargetTicker, setTemplateTargetTicker] = useState(() => user?.preferredTicker || 'RELIANCE.NS');
+  const [armingTemplateId, setArmingTemplateId] = useState<string | null>(null);
+  const [showLibraryTemplateForm, setShowLibraryTemplateForm] = useState(false);
+  const [libraryTemplateName, setLibraryTemplateName] = useState('');
+  const [libraryTemplateDesc, setLibraryTemplateDesc] = useState('');
+  const [libraryTemplateType, setLibraryTemplateType] = useState<AlertRule['type']>('percentage_change');
+  const [libraryTemplateThreshold, setLibraryTemplateThreshold] = useState('3.5');
+  const [libraryTemplateLookback, setLibraryTemplateLookback] = useState<number>(20);
+  const [showModalSaveTemplate, setShowModalSaveTemplate] = useState(false);
+  const [modalTemplateName, setModalTemplateName] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Form Category State
   const [modalCategory, setModalCategory] = useState<'RSI' | 'RISK' | 'PRICE' | 'MODEL'>('RSI');
 
   // Form State
-  const [ticker, setTicker] = useState('AAPL');
+  const [ticker, setTicker] = useState(() => user?.preferredTicker || 'RELIANCE.NS');
   const [alertType, setAlertType] = useState<AlertRule['type']>('rsi_cross');
   const [threshold, setThreshold] = useState('30');
   const [label, setLabel] = useState('');
+  const [maLookbackDays, setMaLookbackDays] = useState<number>(20);
 
   // RSI Specific Form Fields
   const [rsiCondition, setRsiCondition] = useState<'oversold_30' | 'overbought_70' | 'custom'>('oversold_30');
@@ -154,12 +191,16 @@ export const AlertsPage: React.FC = () => {
       setLabel(`Breakout: ${ticker} rises above target ₹/$ ${threshold || '0'}`);
     } else if (alertType === 'price_below') {
       setLabel(`Stop-Loss: ${ticker} drops below limit ₹/$ ${threshold || '0'}`);
+    } else if (alertType === 'percentage_change') {
+      setLabel(`Volatility Spike: ${ticker} single-session move exceeds ±${threshold || '3.5'}%`);
+    } else if (alertType === 'mean_reversion') {
+      setLabel(`Mean Reversion: ${ticker} deviates ±${threshold || '4.0'}% from ${maLookbackDays}-day SMA`);
     } else if (alertType === 'regime_shift') {
       setLabel(`Regime Transition: ${ticker} shifts into High-Volatility Bearish state`);
     } else if (alertType === 'drift_detected') {
       setLabel(`Safety Alarm: ${ticker} statistical feature drift detected`);
     }
-  }, [alertType, ticker, threshold, rsiCondition, rsiPeriod, varConfidenceLevel, varHorizonDays, varMode, volatilityMetric, volatilityLookbackDays]);
+  }, [alertType, ticker, threshold, maLookbackDays, rsiCondition, rsiPeriod, varConfidenceLevel, varHorizonDays, varMode, volatilityMetric, volatilityLookbackDays]);
 
   const loadAlerts = async () => {
     setLoading(true);
@@ -186,9 +227,64 @@ export const AlertsPage: React.FC = () => {
     };
   }, [showAddModal]);
 
+  const updateSoundPrefs = useCallback(
+    (
+      updater: AlertSoundPreferences | ((prev: AlertSoundPreferences) => AlertSoundPreferences),
+      syncToProfile = false
+    ) => {
+      setSoundPrefs((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        writeAlertSoundPreferences(next);
+        if (syncToProfile && user) {
+          const nextMuted = !next.soundEnabled;
+          if (user.notifications?.muteSoundAlerts !== nextMuted) {
+            updateProfile({
+              notifications: {
+                emailAlerts: user.notifications?.emailAlerts ?? true,
+                regimeShifts: user.notifications?.regimeShifts ?? true,
+                driftWarnings: user.notifications?.driftWarnings ?? true,
+                marketOpenSummary: user.notifications?.marketOpenSummary ?? false,
+                muteSoundAlerts: nextMuted
+              }
+            });
+          }
+        }
+        return next;
+      });
+    },
+    [user, updateProfile]
+  );
+
   useEffect(() => {
-    writeAlertSoundPreferences(soundPrefs);
-  }, [soundPrefs]);
+    return subscribeAlertSoundPreferences((nextPrefs) => {
+      setSoundPrefs(nextPrefs);
+    });
+  }, []);
+
+  useEffect(() => {
+    setTriggeredHistory(readTriggeredAlertHistory());
+    return subscribeTriggeredAlertHistory((events) => {
+      setTriggeredHistory(events);
+    });
+  }, []);
+
+  useEffect(() => {
+    setAlertTemplates(readAlertTemplates());
+    return subscribeAlertTemplates((templates) => {
+      setAlertTemplates(templates);
+    });
+  }, []);
+
+  useEffect(() => {
+    const profileMuted = user?.notifications?.muteSoundAlerts;
+    if (profileMuted === undefined) return;
+    const current = readAlertSoundPreferences();
+    if (current.soundEnabled === profileMuted) {
+      const synced = { ...current, soundEnabled: !profileMuted };
+      writeAlertSoundPreferences(synced);
+      setSoundPrefs(synced);
+    }
+  }, [user?.notifications?.muteSoundAlerts]);
 
   useEffect(() => {
     return () => {
@@ -237,18 +333,16 @@ export const AlertsPage: React.FC = () => {
         );
       }
 
-      const eventEntry: TriggeredAlertEvent = {
-        id: `${params.alertId}-${Date.now()}`,
+      const nextEvents = recordTriggeredAlert({
         alertId: params.alertId,
         ticker: params.ticker,
         message: params.message,
         severity: params.severity,
-        triggeredAt: new Date().toISOString(),
         soundPlayed,
         desktopNotified,
         isSimulation: params.isSimulation
-      };
-      setTriggeredHistory((prev) => [eventEntry, ...prev].slice(0, 8));
+      });
+      setTriggeredHistory(nextEvents);
 
       showToast({
         ticker: params.ticker,
@@ -265,18 +359,34 @@ export const AlertsPage: React.FC = () => {
 
   const evaluateLivePriceAlerts = useCallback(
     async (rules: AlertRule[], forceRetrigger = false) => {
-      const enabledPriceAlerts = rules.filter((a) => a.enabled && isPriceAlertRule(a) && a.ticker && a.ticker !== 'ALL');
-      if (enabledPriceAlerts.length === 0) {
+      const enabledLiveAlerts = rules.filter(
+        (a) => a.enabled && (isPriceAlertRule(a) || isMeanReversionAlertRule(a)) && a.ticker && a.ticker !== 'ALL'
+      );
+      if (enabledLiveAlerts.length === 0) {
         setLastPriceCheckAt(new Date().toISOString());
         return;
       }
 
-      const uniqueTickers = Array.from(new Set(enabledPriceAlerts.map((a) => a.ticker.toUpperCase())));
+      const uniqueTickers = Array.from(new Set(enabledLiveAlerts.map((a) => a.ticker.toUpperCase())));
+      const meanRevPairs = Array.from(
+        new Map(
+          enabledLiveAlerts
+            .filter(isMeanReversionAlertRule)
+            .map((a) => {
+              const sym = a.ticker.toUpperCase();
+              const lookback = a.maLookbackDays || 20;
+              return [`${sym}:${lookback}`, { sym, lookback }];
+            })
+        ).values()
+      );
+
       setCheckingPrices(true);
       try {
         const fetchedQuotes: Record<string, StockQuote> = {};
-        await Promise.all(
-          uniqueTickers.map(async (sym) => {
+        const computedSma: Record<string, { sma: number; deviationPct: number; lookback: number }> = {};
+
+        await Promise.all([
+          ...uniqueTickers.map(async (sym) => {
             try {
               const q = await api.getQuote(sym);
               if (q && Number.isFinite(q.price)) {
@@ -285,29 +395,77 @@ export const AlertsPage: React.FC = () => {
             } catch {
               // Skip transient quote failure cleanly without aborting remaining tickers
             }
+          }),
+          ...meanRevPairs.map(async ({ sym, lookback }) => {
+            try {
+              const bars = await api.getHistory(sym, Math.max(lookback + 15, 45));
+              if (Array.isArray(bars) && bars.length > 0) {
+                const slice = bars.slice(-lookback).map((b) => b.close).filter(Number.isFinite);
+                if (slice.length > 0) {
+                  const sma = slice.reduce((acc, v) => acc + v, 0) / slice.length;
+                  if (sma > 0) {
+                    computedSma[`${sym}:${lookback}`] = { sma, deviationPct: 0, lookback };
+                  }
+                }
+              }
+            } catch {
+              // Skip transient history error cleanly
+            }
           })
-        );
+        ]);
 
         if (Object.keys(fetchedQuotes).length > 0) {
           setLiveQuotesByTicker((prev) => ({ ...prev, ...fetchedQuotes }));
         }
+        for (const key of Object.keys(computedSma)) {
+          const sym = key.split(':')[0];
+          const quote = fetchedQuotes[sym];
+          if (quote && computedSma[key].sma > 0) {
+            computedSma[key].deviationPct =
+              ((quote.price - computedSma[key].sma) / computedSma[key].sma) * 100;
+          }
+        }
+        if (Object.keys(computedSma).length > 0) {
+          setLiveSmaByKey((prev) => ({ ...prev, ...computedSma }));
+        }
         setLastPriceCheckAt(new Date().toISOString());
 
         const nowMs = Date.now();
-        for (const alertRule of enabledPriceAlerts) {
-          const quote = fetchedQuotes[alertRule.ticker.toUpperCase()];
+        for (const alertRule of enabledLiveAlerts) {
+          const sym = alertRule.ticker.toUpperCase();
+          const quote = fetchedQuotes[sym];
           if (!quote) continue;
+
+          if (isMeanReversionAlertRule(alertRule)) {
+            const lookback = alertRule.maLookbackDays || 20;
+            const smaEntry = computedSma[`${sym}:${lookback}`];
+            if (!smaEntry) continue;
+            const meanRes = evaluateMeanReversionTrigger(alertRule, quote, smaEntry.sma);
+            if (!meanRes.triggered) continue;
+
+            const cooldownKey = `${alertRule.id}:${alertRule.maDeviationPct ?? alertRule.threshold ?? 4}:${lookback}`;
+            if (!shouldTriggerWithCooldown(cooldownKey, nowMs, forceRetrigger)) {
+              continue;
+            }
+            await fireAudibleAndBrowserNotification({
+              alertId: alertRule.id,
+              ticker: alertRule.ticker,
+              title: `AlphaQuant Mean Reversion: ${alertRule.ticker}`,
+              message: meanRes.message,
+              severity: meanRes.severity,
+              overrideTone: soundPrefs.tone
+            });
+            continue;
+          }
 
           const evalRes = evaluatePriceAlertTrigger(alertRule, quote);
           if (!evalRes.triggered) continue;
 
           const cooldownKey = `${alertRule.id}:${alertRule.threshold ?? alertRule.percentChangeThreshold ?? ''}`;
-          const lastFiredMs = triggeredCooldownRef.current.get(cooldownKey) ?? 0;
-          if (!forceRetrigger && nowMs - lastFiredMs < ALERT_RETRIGGER_COOLDOWN_MS) {
+          if (!shouldTriggerWithCooldown(cooldownKey, nowMs, forceRetrigger)) {
             continue;
           }
 
-          triggeredCooldownRef.current.set(cooldownKey, nowMs);
           await fireAudibleAndBrowserNotification({
             alertId: alertRule.id,
             ticker: alertRule.ticker,
@@ -333,18 +491,40 @@ export const AlertsPage: React.FC = () => {
     return () => clearInterval(interval);
   }, [loading, alerts, evaluateLivePriceAlerts]);
 
-  const handleEnableBrowserNotifications = async () => {
+  const handleRequestNotificationPermission = async () => {
     await unlockAlertAudioContext();
     setAudioBlocked(false);
     const perm = await requestBrowserNotificationPermission();
     setNotificationPermission(perm);
     if (perm === 'granted') {
-      setSoundPrefs((prev) => ({ ...prev, desktopNotificationsEnabled: true }));
+      updateSoundPrefs((prev) => ({ ...prev, desktopNotificationsEnabled: true }));
       dispatchBrowserNotification(
         'AlphaQuant Alerts Armed',
         'Audible & desktop browser notifications are enabled for triggered stock price alerts.',
         'alphaquant-alerts-enabled'
       );
+      showToast({
+        ticker: 'PERMISSIONS',
+        message: 'Browser notification permission granted. You can now toggle alert rules freely.',
+        severity: 'Warning',
+        isPush: true,
+        desktopNotified: true
+      });
+    } else if (perm === 'denied') {
+      updateSoundPrefs((prev) => ({ ...prev, desktopNotificationsEnabled: false }));
+      showToast({
+        ticker: 'PERMISSIONS',
+        message: 'Browser notifications were blocked. In-app & audio alerts remain available, and rules can be toggled.',
+        severity: 'Warning',
+        isPush: false
+      });
+    } else if (perm === 'unsupported') {
+      showToast({
+        ticker: 'PERMISSIONS',
+        message: 'This browser environment does not expose the Notification API. In-app & audio alerts remain active.',
+        severity: 'Warning',
+        isPush: false
+      });
     }
   };
 
@@ -405,9 +585,14 @@ export const AlertsPage: React.FC = () => {
       severity = 'Critical Tail Risk';
       overrideTone = 'urgent';
     } else if (alert.type === 'percentage_change') {
-      const pct = alert.percentChangeThreshold ?? alert.threshold ?? 3;
-      message = `Intraday Move Triggered: [${alert.ticker}] moved >= ${pct}%.`;
+      const pct = alert.percentChangeThreshold ?? alert.threshold ?? 3.5;
+      message = `Volatility Spike Triggered: [${alert.ticker}] moved >= ±${pct}% in session.`;
       severity = 'High Risk';
+    } else if (alert.type === 'mean_reversion') {
+      const dev = alert.maDeviationPct ?? alert.threshold ?? 4.0;
+      const lookback = alert.maLookbackDays || 20;
+      message = `Mean Reversion Triggered: [${alert.ticker}] deviated >= ±${dev}% from ${lookback}-day SMA.`;
+      severity = alert.riskSeverity || 'Warning';
     } else {
       message = `Trigger Activated: ${alert.label} (${alert.type.replace('_', ' ').toUpperCase()})`;
     }
@@ -428,6 +613,15 @@ export const AlertsPage: React.FC = () => {
   };
 
   const handleToggle = async (id: string, curr: boolean) => {
+    if (!canToggleAlertRules(notificationPermission)) {
+      showToast({
+        ticker: 'PERMISSION',
+        message: 'Please click "Request Notification Permission" before toggling alerts.',
+        severity: 'Warning',
+        isPush: false
+      });
+      return;
+    }
     try {
       await api.toggleAlert(id, !curr);
       loadAlerts();
@@ -456,12 +650,15 @@ export const AlertsPage: React.FC = () => {
       const isVar = alertType === 'var_exceeded';
       const isVol = alertType === 'volatility_spike';
       const isPctMove = alertType === 'percentage_change';
+      const isMeanRev = alertType === 'mean_reversion';
 
       await api.createAlert({
         ticker: ticker.toUpperCase(),
         type: alertType,
         threshold: numericVal,
         percentChangeThreshold: isPctMove ? numericVal : undefined,
+        maLookbackDays: isMeanRev ? maLookbackDays : undefined,
+        maDeviationPct: isMeanRev ? numericVal : undefined,
         label,
         // RSI fields
         rsiThreshold: isRsi ? numericVal : undefined,
@@ -479,8 +676,16 @@ export const AlertsPage: React.FC = () => {
         volatilityThresholdPct: isVol ? numericVal : undefined,
         volatilityLookbackDays: isVol ? volatilityLookbackDays : undefined,
         volatilityMetric: isVol ? volatilityMetric : undefined,
-        riskCategory: isRsi ? 'RSI Momentum' : isVar ? 'Value-at-Risk (VaR)' : isVol ? 'Volatility Surge' : undefined,
-        riskSeverity: isRsi ? 'Warning' : isVar || isVol ? riskSeverity : undefined,
+        riskCategory: isRsi
+          ? 'RSI Momentum'
+          : isVar
+          ? 'Value-at-Risk (VaR)'
+          : isVol
+          ? 'Volatility Surge'
+          : isMeanRev || isPctMove
+          ? 'Price & Technical'
+          : undefined,
+        riskSeverity: isRsi || isMeanRev ? 'Warning' : isVar || isVol || isPctMove ? riskSeverity : undefined,
         currentMetricValue: isVar ? (numericVal ? numericVal * 0.88 : 3.2) : isVol ? (numericVal ? numericVal * 0.92 : 32.5) : undefined,
         emailEnabled,
         pushEnabled,
@@ -518,6 +723,194 @@ export const AlertsPage: React.FC = () => {
     setShowAddModal(true);
   };
 
+  const handleApplyTemplateToBuilder = (tpl: AlertTemplate) => {
+    setModalCategory(tpl.category);
+    setAlertType(tpl.alertType);
+    setThreshold(tpl.threshold);
+    setTicker(templateTargetTicker);
+    if (tpl.maLookbackDays) setMaLookbackDays(tpl.maLookbackDays);
+    if (tpl.rsiCondition) setRsiCondition(tpl.rsiCondition);
+    if (tpl.rsiPeriod) setRsiPeriod(tpl.rsiPeriod);
+    if (tpl.varConfidenceLevel) setVarConfidenceLevel(tpl.varConfidenceLevel);
+    if (tpl.varHorizonDays) setVarHorizonDays(tpl.varHorizonDays);
+    if (tpl.volatilityLookbackDays) setVolatilityLookbackDays(tpl.volatilityLookbackDays);
+    if (tpl.volatilityMetric) setVolatilityMetric(tpl.volatilityMetric);
+    if (tpl.riskSeverity) setRiskSeverity(tpl.riskSeverity);
+    setPushEnabled(true);
+    setEmailEnabled(true);
+    setShowModalSaveTemplate(false);
+    setShowAddModal(true);
+  };
+
+  const handleQuickArmTemplate = async (tpl: AlertTemplate) => {
+    setArmingTemplateId(tpl.id);
+    try {
+      await unlockAlertAudioContext();
+      const payload = buildAlertPayloadFromTemplate(tpl, templateTargetTicker);
+      await api.createAlert(payload);
+      await loadAlerts();
+      showToast({
+        ticker: (payload.ticker || templateTargetTicker).toUpperCase(),
+        message: `Armed "${tpl.name}" template on ${(payload.ticker || templateTargetTicker).toUpperCase()}.`,
+        severity: tpl.riskSeverity || 'Warning',
+        isPush: true
+      });
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setArmingTemplateId(null);
+    }
+  };
+
+  const handleSaveCustomTemplateFromLibrary = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = libraryTemplateName.trim();
+    if (!cleanName) return;
+    const category: AlertTemplateCategory =
+      libraryTemplateType === 'rsi_cross'
+        ? 'RSI'
+        : libraryTemplateType === 'var_exceeded' || libraryTemplateType === 'volatility_spike'
+        ? 'RISK'
+        : libraryTemplateType === 'regime_shift' ||
+          libraryTemplateType === 'drift_detected' ||
+          libraryTemplateType === 'interval_widening'
+        ? 'MODEL'
+        : 'PRICE';
+    const numericVal = parseFloat(libraryTemplateThreshold);
+
+    saveCustomAlertTemplate({
+      name: cleanName,
+      description: libraryTemplateDesc.trim(),
+      category,
+      alertType: libraryTemplateType,
+      threshold: libraryTemplateThreshold || '3.5',
+      percentChangeThreshold:
+        libraryTemplateType === 'percentage_change' && Number.isFinite(numericVal) ? numericVal : undefined,
+      maLookbackDays: libraryTemplateType === 'mean_reversion' ? libraryTemplateLookback : undefined,
+      maDeviationPct:
+        libraryTemplateType === 'mean_reversion' && Number.isFinite(numericVal) ? numericVal : undefined,
+      rsiCondition:
+        libraryTemplateType === 'rsi_cross'
+          ? Number.isFinite(numericVal) && numericVal <= 30
+            ? 'oversold_30'
+            : Number.isFinite(numericVal) && numericVal >= 70
+            ? 'overbought_70'
+            : 'custom'
+          : undefined,
+      rsiPeriod: libraryTemplateType === 'rsi_cross' ? 14 : undefined,
+      varConfidenceLevel: libraryTemplateType === 'var_exceeded' ? 95 : undefined,
+      varHorizonDays: libraryTemplateType === 'var_exceeded' ? 1 : undefined,
+      volatilityLookbackDays: libraryTemplateType === 'volatility_spike' ? libraryTemplateLookback : undefined,
+      volatilityMetric: libraryTemplateType === 'volatility_spike' ? 'annualized' : undefined,
+      riskSeverity:
+        libraryTemplateType === 'var_exceeded' || libraryTemplateType === 'price_below'
+          ? 'Critical Tail Risk'
+          : libraryTemplateType === 'percentage_change' || libraryTemplateType === 'volatility_spike'
+          ? 'High Risk'
+          : 'Warning'
+    });
+
+    setLibraryTemplateName('');
+    setLibraryTemplateDesc('');
+    setShowLibraryTemplateForm(false);
+    showToast({
+      ticker: 'TEMPLATES',
+      message: `Saved custom alert template "${cleanName}" to your Alert Templates Library.`,
+      severity: 'Warning',
+      isPush: false
+    });
+  };
+
+  const handleSaveTemplateFromModal = () => {
+    const cleanName = modalTemplateName.trim();
+    if (!cleanName) return;
+    const numericVal = parseFloat(threshold);
+
+    saveCustomAlertTemplate({
+      name: cleanName,
+      description: label || `Custom ${alertType.replace('_', ' ')} template`,
+      category: modalCategory,
+      alertType,
+      threshold,
+      percentChangeThreshold:
+        alertType === 'percentage_change' && Number.isFinite(numericVal) ? numericVal : undefined,
+      maLookbackDays: alertType === 'mean_reversion' ? maLookbackDays : undefined,
+      maDeviationPct:
+        alertType === 'mean_reversion' && Number.isFinite(numericVal) ? numericVal : undefined,
+      rsiCondition: alertType === 'rsi_cross' ? rsiCondition : undefined,
+      rsiPeriod: alertType === 'rsi_cross' ? rsiPeriod : undefined,
+      varConfidenceLevel: alertType === 'var_exceeded' ? varConfidenceLevel : undefined,
+      varHorizonDays: alertType === 'var_exceeded' ? varHorizonDays : undefined,
+      volatilityLookbackDays: alertType === 'volatility_spike' ? volatilityLookbackDays : undefined,
+      volatilityMetric: alertType === 'volatility_spike' ? volatilityMetric : undefined,
+      riskSeverity
+    });
+
+    setModalTemplateName('');
+    setShowModalSaveTemplate(false);
+    showToast({
+      ticker: 'TEMPLATES',
+      message: `Saved template "${cleanName}" into Alert Templates Library.`,
+      severity: 'Warning',
+      isPush: false
+    });
+  };
+
+  const handleSaveExistingRuleAsTemplate = (rule: AlertRule) => {
+    const category: AlertTemplateCategory =
+      rule.type === 'rsi_cross'
+        ? 'RSI'
+        : rule.type === 'var_exceeded' || rule.type === 'volatility_spike'
+        ? 'RISK'
+        : rule.type === 'regime_shift' ||
+          rule.type === 'drift_detected' ||
+          rule.type === 'interval_widening' ||
+          rule.type === 'sentiment_shift'
+        ? 'MODEL'
+        : 'PRICE';
+    const rawThresh =
+      rule.percentChangeThreshold ??
+      rule.maDeviationPct ??
+      rule.rsiThreshold ??
+      rule.varThresholdPct ??
+      rule.volatilityThresholdPct ??
+      rule.threshold ??
+      3.5;
+    const templateName = `${rule.ticker} ${rule.type.replace('_', ' ')} (${rawThresh})`;
+
+    saveCustomAlertTemplate({
+      name: templateName,
+      description: rule.label,
+      category,
+      alertType: rule.type,
+      threshold: String(rawThresh),
+      percentChangeThreshold: rule.percentChangeThreshold,
+      maLookbackDays: rule.maLookbackDays,
+      maDeviationPct: rule.maDeviationPct,
+      rsiCondition:
+        rule.rsiCondition === 'oversold_30' || rule.rsiCondition === 'cross_below'
+          ? 'oversold_30'
+          : rule.rsiCondition === 'overbought_70' || rule.rsiCondition === 'cross_above'
+          ? 'overbought_70'
+          : rule.rsiCondition === 'custom'
+          ? 'custom'
+          : undefined,
+      rsiPeriod: rule.rsiPeriod,
+      varConfidenceLevel: rule.varConfidenceLevel,
+      varHorizonDays: rule.varHorizonDays,
+      volatilityLookbackDays: rule.volatilityLookbackDays,
+      volatilityMetric: rule.volatilityMetric,
+      riskSeverity: rule.riskSeverity || 'Warning'
+    });
+
+    showToast({
+      ticker: rule.ticker,
+      message: `Saved "${templateName}" to Alert Templates Library.`,
+      severity: rule.riskSeverity || 'Warning',
+      isPush: false
+    });
+  };
+
   // Filter alerts by category
   const filteredAlerts = useMemo(() => {
     if (activeFilter === 'RSI') {
@@ -527,7 +920,13 @@ export const AlertsPage: React.FC = () => {
       return alerts.filter(a => a.type === 'var_exceeded' || a.type === 'volatility_spike');
     }
     if (activeFilter === 'PRICE') {
-      return alerts.filter(a => a.type === 'price_above' || a.type === 'price_below' || a.type === 'percentage_change');
+      return alerts.filter(
+        a =>
+          a.type === 'price_above' ||
+          a.type === 'price_below' ||
+          a.type === 'percentage_change' ||
+          a.type === 'mean_reversion'
+      );
     }
     if (activeFilter === 'MODEL') {
       return alerts.filter(a => a.type === 'regime_shift' || a.type === 'drift_detected' || a.type === 'interval_widening' || a.type === 'sentiment_shift');
@@ -538,9 +937,17 @@ export const AlertsPage: React.FC = () => {
   // Telemetry counts
   const rsiAlertsCount = alerts.filter(a => a.type === 'rsi_cross').length;
   const riskAlertsCount = alerts.filter(a => a.type === 'var_exceeded' || a.type === 'volatility_spike').length;
-  const priceAlertsCount = alerts.filter(a => a.type === 'price_above' || a.type === 'price_below' || a.type === 'percentage_change').length;
+  const priceAlertsCount = alerts.filter(
+    a =>
+      a.type === 'price_above' ||
+      a.type === 'price_below' ||
+      a.type === 'percentage_change' ||
+      a.type === 'mean_reversion'
+  ).length;
   const modelAlertsCount = alerts.filter(a => a.type === 'regime_shift' || a.type === 'drift_detected' || a.type === 'interval_widening' || a.type === 'sentiment_shift').length;
   const activeMonitorsCount = alerts.filter(a => a.enabled).length;
+  const triggeredTodayCount = countTriggeredToday(triggeredHistory);
+  const unacknowledgedCount = countUnacknowledgedTriggeredAlerts(triggeredHistory);
 
   return (
     <div className="space-y-4 sm:space-y-6 animate-fadeIn">
@@ -582,6 +989,154 @@ export const AlertsPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* 1B. Top-Level Alert Status Summary: Active Alerts Count, Total Triggered Today & Recent Alert History */}
+      <section aria-label="Alert Status Summary" className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+        {/* Active Alerts Count */}
+        <div className="lg:col-span-3 p-4 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Active Alerts Count</span>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold border border-emerald-500/25">
+              Armed
+            </span>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+              {activeMonitorsCount}
+            </span>
+            <span className="text-xs font-mono text-slate-400">/ {alerts.length} rules</span>
+          </div>
+          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 flex items-center justify-between pt-1 border-t border-slate-100 dark:border-slate-800/80">
+            <span>Live Price Rules</span>
+            <span className="font-semibold text-cyan-600 dark:text-cyan-400 tabular-nums">{priceAlertsCount}</span>
+          </div>
+        </div>
+
+        {/* Total Triggered Today */}
+        <div className="lg:col-span-3 p-4 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col justify-between space-y-2">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Total Triggered Today</span>
+            {unacknowledgedCount > 0 ? (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold border border-amber-500/30 flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                {unacknowledgedCount} New
+              </span>
+            ) : (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 font-semibold">
+                Up to date
+              </span>
+            )}
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-bold font-mono text-amber-600 dark:text-amber-400 tabular-nums">
+              {triggeredTodayCount}
+            </span>
+            <span className="text-xs font-mono text-slate-400">today</span>
+          </div>
+          <div className="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-slate-800/80 text-[11px] font-mono">
+            <span className="text-slate-500 dark:text-slate-400">
+              {unacknowledgedCount > 0 ? `${unacknowledgedCount} unacknowledged` : 'All acknowledged'}
+            </span>
+            {unacknowledgedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setTriggeredHistory(acknowledgeAllTriggeredAlerts())}
+                className="text-cyan-600 dark:text-cyan-400 hover:underline font-semibold cursor-pointer"
+              >
+                Acknowledge All
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Recent Alert History Feed */}
+        <div className="lg:col-span-6 p-4 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <BellRing className="w-4 h-4 text-amber-500 shrink-0" />
+              <span className="font-semibold text-slate-900 dark:text-white">Recent Alert History</span>
+              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                {triggeredHistory.length}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] font-mono">
+              {unacknowledgedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTriggeredHistory(acknowledgeAllTriggeredAlerts())}
+                  className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-semibold cursor-pointer transition-colors"
+                >
+                  Acknowledge All ({unacknowledgedCount})
+                </button>
+              )}
+              {triggeredHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTriggeredHistory(clearTriggeredAlertHistory())}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          {triggeredHistory.length === 0 ? (
+            <div className="flex-1 flex items-center justify-center py-4 px-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-dashed border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-500 dark:text-slate-400 text-center">
+              No triggered alerts recorded yet today. Live price monitors check every 30s, or click &ldquo;Test&rdquo; on any rule below.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-36 overflow-y-auto pr-1">
+              {triggeredHistory.slice(0, 10).map((ev) => (
+                <div
+                  key={ev.id}
+                  className={`py-1.5 px-1.5 rounded flex items-center justify-between gap-2 text-[11px] ${
+                    !ev.acknowledged ? 'bg-amber-500/5' : ''
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {!ev.acknowledged ? (
+                      <span
+                        title="Unacknowledged alert"
+                        className="w-2 h-2 rounded-full bg-amber-500 shrink-0 animate-pulse"
+                      />
+                    ) : (
+                      <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+                    )}
+                    <span className="font-mono font-bold text-cyan-600 dark:text-cyan-400 shrink-0">{ev.ticker}</span>
+                    <span className="text-slate-700 dark:text-slate-300 truncate">{ev.message}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 font-mono text-[10px] text-slate-400">
+                    {ev.isSimulation && <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800">Test</span>}
+                    {ev.soundPlayed && (
+                      <span title="Audible alert played">
+                        <Volume2 className="w-3 h-3 text-emerald-500" />
+                      </span>
+                    )}
+                    {ev.desktopNotified && (
+                      <span title="Browser notification sent">
+                        <Bell className="w-3 h-3 text-cyan-500" />
+                      </span>
+                    )}
+                    <span className="tabular-nums">
+                      {new Date(ev.triggeredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                    </span>
+                    {!ev.acknowledged && (
+                      <button
+                        type="button"
+                        onClick={() => setTriggeredHistory(acknowledgeTriggeredAlert(ev.id))}
+                        className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-emerald-500/20 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                      >
+                        Ack
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* 2. Telemetry Summary Cards */}
       <div id="tour-risk-alerts" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -651,6 +1206,248 @@ export const AlertsPage: React.FC = () => {
         </div>
       </div>
 
+      {/* 2B. Alert Templates Library (Built-in Volatility Spike, Mean Reversion & Saved Custom Templates) */}
+      <section
+        aria-label="Alert Templates Library"
+        className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div className="p-2 rounded-xl bg-cyan-500/15 border border-cyan-500/25 text-cyan-600 dark:text-cyan-400">
+              <Bookmark className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white font-display flex items-center gap-2">
+                <span>Alert Templates Library</span>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                  {alertTemplates.length} Templates
+                </span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Save reusable configurations and apply predefined setups like <strong>Volatility Spike</strong> or <strong>Mean Reversion</strong> in one click.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-48 sm:w-56">
+              <CompanySearchCombobox
+                compact
+                initialValue={templateTargetTicker}
+                placeholder="Target ticker for template..."
+                onSelect={(item) => setTemplateTargetTicker(item.ticker)}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowLibraryTemplateForm((prev) => !prev)}
+              className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-200 text-white dark:text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              <span>{showLibraryTemplateForm ? 'Close Template Form' : 'Save Custom Template'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Inline Custom Alert Template Creator */}
+        {showLibraryTemplateForm && (
+          <form
+            onSubmit={handleSaveCustomTemplateFromLibrary}
+            className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 text-xs"
+          >
+            <div className="md:col-span-3">
+              <label className="block font-mono text-[11px] text-slate-600 dark:text-slate-400 mb-1">
+                Template Name:
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. Earnings Gap Spike"
+                value={libraryTemplateName}
+                onChange={(e) => setLibraryTemplateName(e.target.value)}
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block font-mono text-[11px] text-slate-600 dark:text-slate-400 mb-1">
+                Strategy / Rule Type:
+              </label>
+              <select
+                value={libraryTemplateType}
+                onChange={(e) => {
+                  const nextType = e.target.value as AlertRule['type'];
+                  setLibraryTemplateType(nextType);
+                  if (nextType === 'percentage_change') setLibraryTemplateThreshold('3.5');
+                  else if (nextType === 'mean_reversion') {
+                    setLibraryTemplateThreshold('4.0');
+                    setLibraryTemplateLookback(20);
+                  } else if (nextType === 'rsi_cross') setLibraryTemplateThreshold('30');
+                  else if (nextType === 'var_exceeded') setLibraryTemplateThreshold('3.8');
+                  else if (nextType === 'volatility_spike') setLibraryTemplateThreshold('35.0');
+                }}
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+              >
+                <option value="percentage_change">Volatility Spike (% Intraday Move)</option>
+                <option value="mean_reversion">Mean Reversion (SMA % Deviation)</option>
+                <option value="rsi_cross">RSI Threshold Cross (30 / 70)</option>
+                <option value="var_exceeded">Value-at-Risk Breach (%)</option>
+                <option value="volatility_spike">Realized Volatility Ceiling (%)</option>
+                <option value="price_above">Price Breakout Above</option>
+                <option value="price_below">Stop-Loss Below</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block font-mono text-[11px] text-slate-600 dark:text-slate-400 mb-1">
+                {libraryTemplateType === 'percentage_change'
+                  ? 'Move Threshold (%):'
+                  : libraryTemplateType === 'mean_reversion'
+                  ? 'SMA Deviation (%):'
+                  : 'Threshold:'}
+              </label>
+              <input
+                type="number"
+                step="0.1"
+                required
+                value={libraryTemplateThreshold}
+                onChange={(e) => setLibraryTemplateThreshold(e.target.value)}
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+
+            {libraryTemplateType === 'mean_reversion' && (
+              <div className="md:col-span-1">
+                <label className="block font-mono text-[11px] text-slate-600 dark:text-slate-400 mb-1">
+                  SMA Days:
+                </label>
+                <input
+                  type="number"
+                  min={5}
+                  max={200}
+                  value={libraryTemplateLookback}
+                  onChange={(e) => setLibraryTemplateLookback(Math.max(5, Number(e.target.value) || 20))}
+                  className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+            )}
+
+            <div className={libraryTemplateType === 'mean_reversion' ? 'md:col-span-3' : 'md:col-span-4'}>
+              <label className="block font-mono text-[11px] text-slate-600 dark:text-slate-400 mb-1">
+                Description (Optional):
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="Describe trigger conditions..."
+                  value={libraryTemplateDesc}
+                  onChange={(e) => setLibraryTemplateDesc(e.target.value)}
+                  className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
+                />
+                <button
+                  type="submit"
+                  className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold shrink-0 cursor-pointer transition-colors"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Alert Templates Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
+          {alertTemplates.map((tpl) => {
+            const specLabel =
+              tpl.alertType === 'percentage_change'
+                ? `±${tpl.percentChangeThreshold ?? tpl.threshold}% single-day move`
+                : tpl.alertType === 'mean_reversion'
+                ? `±${tpl.maDeviationPct ?? tpl.threshold}% vs ${tpl.maLookbackDays || 20}D SMA`
+                : tpl.alertType === 'rsi_cross'
+                ? `${tpl.rsiPeriod || 14}D RSI ${Number(tpl.threshold) <= 50 ? '<=' : '>='} ${tpl.threshold}`
+                : tpl.alertType === 'var_exceeded'
+                ? `${tpl.varHorizonDays || 1}D ${tpl.varConfidenceLevel || 95}% VaR > ${tpl.threshold}%`
+                : tpl.alertType === 'volatility_spike'
+                ? `${tpl.volatilityLookbackDays || 30}D Vol > ${tpl.threshold}%`
+                : `Target ${tpl.threshold || 'Active'}`;
+
+            return (
+              <div
+                key={tpl.id}
+                className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 hover:border-cyan-400 dark:hover:border-cyan-700 transition-colors flex flex-col justify-between space-y-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {tpl.alertType === 'percentage_change' ? (
+                        <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                      ) : tpl.alertType === 'mean_reversion' ? (
+                        <Compass className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                      ) : tpl.alertType === 'rsi_cross' ? (
+                        <Activity className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      ) : (
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                      )}
+                      <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {tpl.name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        className={`text-[9px] font-mono px-1.5 py-0.2 rounded font-bold uppercase ${
+                          tpl.isBuiltIn
+                            ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                            : 'bg-purple-500/15 text-purple-700 dark:text-purple-300'
+                        }`}
+                      >
+                        {tpl.isBuiltIn ? 'Built-in' : 'Custom'}
+                      </span>
+                      {!tpl.isBuiltIn && (
+                        <button
+                          type="button"
+                          onClick={() => deleteCustomAlertTemplate(tpl.id)}
+                          title="Delete custom template"
+                          className="text-slate-400 hover:text-rose-500 cursor-pointer p-0.5"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="text-[10px] font-mono font-semibold text-cyan-700 dark:text-cyan-300 bg-cyan-500/10 border border-cyan-500/20 rounded px-2 py-0.5 inline-block">
+                    {specLabel}
+                  </div>
+
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug line-clamp-2">
+                    {tpl.description}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800/80 text-[11px] font-mono">
+                  <button
+                    type="button"
+                    onClick={() => handleApplyTemplateToBuilder(tpl)}
+                    className="flex-1 px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-cyan-500 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer transition-colors"
+                  >
+                    Apply
+                  </button>
+                  <button
+                    type="button"
+                    disabled={armingTemplateId === tpl.id}
+                    onClick={() => handleQuickArmTemplate(tpl)}
+                    className="flex-1 px-2 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold cursor-pointer transition-colors disabled:opacity-60 flex items-center justify-center gap-1"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>{armingTemplateId === tpl.id ? 'Arming...' : `Arm ${templateTargetTicker.split('.')[0]}`}</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       {/* 3. Quick-Add RSI & Risk Presets Banner */}
       <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs flex-wrap">
         <div className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-semibold font-mono">
@@ -711,7 +1508,7 @@ export const AlertsPage: React.FC = () => {
                 await unlockAlertAudioContext();
                 setAudioBlocked(false);
               }
-              setSoundPrefs((prev) => ({ ...prev, soundEnabled: nextEnabled }));
+              updateSoundPrefs((prev) => ({ ...prev, soundEnabled: nextEnabled }), true);
             }}
             className={`px-2.5 py-1.5 rounded-lg border font-mono font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
               soundPrefs.soundEnabled
@@ -727,7 +1524,7 @@ export const AlertsPage: React.FC = () => {
             <span>Tone:</span>
             <select
               value={soundPrefs.tone}
-              onChange={(e) => setSoundPrefs((prev) => ({ ...prev, tone: e.target.value as AlertSoundTone }))}
+              onChange={(e) => updateSoundPrefs((prev) => ({ ...prev, tone: e.target.value as AlertSoundTone }))}
               disabled={!soundPrefs.soundEnabled}
               className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-slate-900 dark:text-white text-xs font-mono disabled:opacity-50"
             >
@@ -746,7 +1543,7 @@ export const AlertsPage: React.FC = () => {
               step={5}
               value={Math.round(soundPrefs.volume * 100)}
               onChange={(e) =>
-                setSoundPrefs((prev) => ({ ...prev, volume: Number(e.target.value) / 100 }))
+                updateSoundPrefs((prev) => ({ ...prev, volume: Number(e.target.value) / 100 }))
               }
               disabled={!soundPrefs.soundEnabled}
               className="w-20 accent-cyan-500 cursor-pointer disabled:opacity-50"
@@ -765,40 +1562,52 @@ export const AlertsPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 font-mono">
-          {notificationPermission === 'granted' ? (
+          {notificationPermission !== 'granted' && (
             <button
               type="button"
-              onClick={() =>
-                setSoundPrefs((prev) => ({
-                  ...prev,
-                  desktopNotificationsEnabled: !prev.desktopNotificationsEnabled
-                }))
-              }
-              className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                soundPrefs.desktopNotificationsEnabled
-                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500'
-              }`}
-            >
-              <Bell className="w-3.5 h-3.5" />
-              <span>
-                {soundPrefs.desktopNotificationsEnabled ? 'Browser Popups On' : 'Browser Popups Off'}
-              </span>
-            </button>
-          ) : notificationPermission === 'default' ? (
-            <button
-              type="button"
-              onClick={handleEnableBrowserNotifications}
-              className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+              onClick={handleRequestNotificationPermission}
+              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
             >
               <BellRing className="w-3.5 h-3.5" />
-              <span>Enable Browser Popups</span>
+              <span>Request Notification Permission</span>
             </button>
-          ) : (
-            <span className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500">
-              {notificationPermission === 'denied' ? 'Browser Popups Blocked' : 'Browser Popups Unsupported'}
-            </span>
           )}
+
+          <button
+            type="button"
+            disabled={notificationPermission !== 'granted'}
+            title={
+              notificationPermission === 'granted'
+                ? 'Toggle browser popup notifications'
+                : 'Click "Request Notification Permission" first'
+            }
+            onClick={() =>
+              updateSoundPrefs((prev) => ({
+                ...prev,
+                desktopNotificationsEnabled: !prev.desktopNotificationsEnabled
+              }))
+            }
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              notificationPermission !== 'granted'
+                ? 'bg-slate-100 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-400 cursor-not-allowed opacity-60'
+                : soundPrefs.desktopNotificationsEnabled
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 cursor-pointer'
+                : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500 cursor-pointer'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>
+              {notificationPermission === 'granted'
+                ? soundPrefs.desktopNotificationsEnabled
+                  ? 'Browser Popups On'
+                  : 'Browser Popups Off'
+                : notificationPermission === 'denied'
+                ? 'Browser Popups Blocked'
+                : notificationPermission === 'unsupported'
+                ? 'Browser Popups Unsupported'
+                : 'Browser Popups Locked'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -821,6 +1630,25 @@ export const AlertsPage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {notificationPermission === 'default' && (
+        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2">
+            <BellRing className="w-4 h-4 text-amber-500 shrink-0" />
+            <span>
+              Browser notification permission has not been requested yet. Allow or respond to browser notifications before toggling alert rules.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRequestNotificationPermission}
+            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer shrink-0 flex items-center gap-1.5 transition-colors"
+          >
+            <BellRing className="w-3.5 h-3.5" />
+            <span>Request Notification Permission</span>
+          </button>
+        </div>
+      )}
 
       {audioBlocked && (
         <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
@@ -979,51 +1807,6 @@ export const AlertsPage: React.FC = () => {
         </div>
       )}
 
-      {/* 5B. Recent Triggered Alerts Log */}
-      {triggeredHistory.length > 0 && (
-        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-mono font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-              <BellRing className="w-3.5 h-3.5 text-amber-500" />
-              <span>Triggered Alerts Feed ({triggeredHistory.length})</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setTriggeredHistory([])}
-              className="text-[11px] font-mono text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-            >
-              Clear
-            </button>
-          </div>
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-40 overflow-y-auto">
-            {triggeredHistory.map((ev) => (
-              <div key={ev.id} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="font-mono font-bold text-cyan-600 dark:text-cyan-400 shrink-0">{ev.ticker}</span>
-                  <span className="text-slate-700 dark:text-slate-300 truncate">{ev.message}</span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0 font-mono text-[10px] text-slate-400">
-                  {ev.isSimulation && <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800">Test</span>}
-                  {ev.soundPlayed && (
-                    <span title="Audible alert played">
-                      <Volume2 className="w-3 h-3 text-emerald-500" />
-                    </span>
-                  )}
-                  {ev.desktopNotified && (
-                    <span title="Browser notification sent">
-                      <Bell className="w-3 h-3 text-cyan-500" />
-                    </span>
-                  )}
-                  <span className="tabular-nums">
-                    {new Date(ev.triggeredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* 6. Alerts Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-4">
         {filteredAlerts.length === 0 ? (
@@ -1037,12 +1820,12 @@ export const AlertsPage: React.FC = () => {
             const isRsi = a.type === 'rsi_cross';
             const isVar = a.type === 'var_exceeded';
             const isVol = a.type === 'volatility_spike';
+            const isMeanRev = a.type === 'mean_reversion';
             const isRisk = isVar || isVol;
 
             // For RSI alerts:
             const rsiThresh = a.rsiThreshold || a.threshold || 50;
             const isRsiOversold = a.rsiCondition === 'oversold_30' || rsiThresh <= 30;
-            const isRsiOverbought = a.rsiCondition === 'overbought_70' || rsiThresh >= 70;
             const currentRsi = a.currentRsiValue || (isRsiOversold ? 33.4 : 68.2);
 
             // Compute proximity of current metric to threshold if available
@@ -1079,6 +1862,8 @@ export const AlertsPage: React.FC = () => {
                           ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/25'
                           : isVol
                           ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25'
+                          : isMeanRev
+                          ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/25'
                           : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                       }`}>
                         {isRsi ? (
@@ -1097,6 +1882,8 @@ export const AlertsPage: React.FC = () => {
                           'VaR Risk Breach'
                         ) : isVol ? (
                           'Volatility Surge'
+                        ) : isMeanRev ? (
+                          'Mean Reversion'
                         ) : (
                           a.type.replace('_', ' ').toUpperCase()
                         )}
@@ -1112,11 +1899,29 @@ export const AlertsPage: React.FC = () => {
                         <Play className="w-2.5 h-2.5" />
                         <span>Test</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveExistingRuleAsTemplate(a)}
+                        title="Save rule configuration as reusable Alert Template"
+                        className="p-1 rounded text-slate-400 hover:text-cyan-500 transition-colors cursor-pointer"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5" />
+                      </button>
                       <input
                         type="checkbox"
                         checked={a.enabled}
+                        disabled={!alertsToggleUnlocked}
+                        title={
+                          alertsToggleUnlocked
+                            ? a.enabled
+                              ? 'Disable alert rule'
+                              : 'Enable alert rule'
+                            : 'Click "Request Notification Permission" before toggling alerts'
+                        }
                         onChange={() => handleToggle(a.id, a.enabled)}
-                        className="rounded bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-cyan-500 focus:ring-0 cursor-pointer"
+                        className={`rounded bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-cyan-500 focus:ring-0 ${
+                          alertsToggleUnlocked ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'
+                        }`}
                       />
                       <button
                         onClick={() => handleDelete(a.id)}
@@ -1210,15 +2015,27 @@ export const AlertsPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Traditional Threshold for Price Alerts */}
-                  {!isRisk && !isRsi && (a.threshold !== undefined || a.percentChangeThreshold !== undefined) && (() => {
-                    const liveQuote = liveQuotesByTicker[a.ticker.toUpperCase()];
-                    const priceCheck = liveQuote && isPriceAlertRule(a)
-                      ? evaluatePriceAlertTrigger(a, liveQuote)
-                      : null;
-                    const displayVal = a.type === 'percentage_change'
-                      ? `${a.percentChangeThreshold ?? a.threshold}%`
-                      : `${liveQuote?.currency || '₹/$'} ${(a.threshold ?? 0).toLocaleString()}`;
+                  {/* Traditional Threshold & Mean Reversion Telemetry for Price Alerts */}
+                  {!isRisk && !isRsi && (a.threshold !== undefined || a.percentChangeThreshold !== undefined || a.maDeviationPct !== undefined) && (() => {
+                    const sym = a.ticker.toUpperCase();
+                    const liveQuote = liveQuotesByTicker[sym];
+                    const lookback = a.maLookbackDays || 20;
+                    const smaInfo = isMeanRev ? liveSmaByKey[`${sym}:${lookback}`] : undefined;
+                    const meanRevCheck =
+                      isMeanRev && liveQuote && smaInfo
+                        ? evaluateMeanReversionTrigger(a, liveQuote, smaInfo.sma)
+                        : null;
+                    const priceCheck =
+                      liveQuote && isPriceAlertRule(a)
+                        ? evaluatePriceAlertTrigger(a, liveQuote)
+                        : null;
+                    const activeCheck = isMeanRev ? meanRevCheck : priceCheck;
+                    const displayVal =
+                      a.type === 'percentage_change'
+                        ? `±${a.percentChangeThreshold ?? a.threshold}%`
+                        : isMeanRev
+                        ? `±${a.maDeviationPct ?? a.threshold ?? 4.0}% vs ${lookback}D SMA`
+                        : `${liveQuote?.currency || '₹/$'} ${(a.threshold ?? 0).toLocaleString()}`;
 
                     return (
                       <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 space-y-1 text-[11px] font-mono">
@@ -1226,16 +2043,25 @@ export const AlertsPage: React.FC = () => {
                           <span className="text-slate-500 dark:text-slate-400">Trigger Threshold:</span>
                           <span className="font-bold text-slate-900 dark:text-white tabular-nums">{displayVal}</span>
                         </div>
-                        {liveQuote && isPriceAlertRule(a) && (
+                        {isMeanRev && smaInfo && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">{lookback}D SMA / Dev:</span>
+                            <span className="font-bold text-cyan-600 dark:text-cyan-400 tabular-nums">
+                              {liveQuote?.currency || ''} {smaInfo.sma.toFixed(2)} ({smaInfo.deviationPct >= 0 ? '+' : ''}
+                              {smaInfo.deviationPct.toFixed(2)}%)
+                            </span>
+                          </div>
+                        )}
+                        {liveQuote && (isPriceAlertRule(a) || isMeanRev) && (
                           <div className="flex items-center justify-between">
                             <span className="text-slate-500 dark:text-slate-400">Live Price:</span>
                             <span className={`font-bold tabular-nums flex items-center gap-1.5 ${
-                              priceCheck?.triggered ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-200'
+                              activeCheck?.triggered ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-200'
                             }`}>
                               <span>
                                 {liveQuote.currency} {liveQuote.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                               </span>
-                              {priceCheck?.triggered && (
+                              {activeCheck?.triggered && (
                                 <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9px] uppercase font-bold">
                                   Triggered
                                 </span>
@@ -1618,27 +2444,63 @@ export const AlertsPage: React.FC = () => {
                     <label className="block text-slate-600 dark:text-slate-400 font-mono mb-1">Price Trigger Type:</label>
                     <select
                       value={alertType}
-                      onChange={(e) => setAlertType(e.target.value as any)}
+                      onChange={(e) => {
+                        const nextType = e.target.value as AlertRule['type'];
+                        setAlertType(nextType);
+                        if (nextType === 'percentage_change') setThreshold('3.5');
+                        else if (nextType === 'mean_reversion') setThreshold('4.0');
+                      }}
                       className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
                     >
                       <option value="price_above">Price Rises Above Target Resistance</option>
                       <option value="price_below">Price Drops Below Support Limit</option>
-                      <option value="percentage_change">Single-Day Percentage Change Breakout</option>
+                      <option value="percentage_change">Volatility Spike (Single-Day % Change)</option>
+                      <option value="mean_reversion">Mean Reversion (Price vs Moving Average % Deviation)</option>
                     </select>
                   </div>
 
-                  <div>
-                    <label className="block text-slate-600 dark:text-slate-400 font-mono mb-1">
-                      {alertType === 'percentage_change' ? 'Percentage Move Threshold (%):' : 'Target Price Value (₹ / $):'}
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      placeholder={alertType === 'percentage_change' ? 'e.g. 3.5' : 'e.g. 3050.00'}
-                      value={threshold}
-                      onChange={(e) => setThreshold(e.target.value)}
-                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
-                    />
+                  <div className={alertType === 'mean_reversion' ? 'grid grid-cols-2 gap-2.5' : ''}>
+                    <div>
+                      <label className="block text-slate-600 dark:text-slate-400 font-mono mb-1">
+                        {alertType === 'percentage_change'
+                          ? 'Percentage Move Threshold (%):'
+                          : alertType === 'mean_reversion'
+                          ? 'MA Deviation Threshold (%):'
+                          : 'Target Price Value (₹ / $):'}
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder={
+                          alertType === 'percentage_change'
+                            ? 'e.g. 3.5'
+                            : alertType === 'mean_reversion'
+                            ? 'e.g. 4.0'
+                            : 'e.g. 3050.00'
+                        }
+                        value={threshold}
+                        onChange={(e) => setThreshold(e.target.value)}
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    {alertType === 'mean_reversion' && (
+                      <div>
+                        <label className="block text-slate-600 dark:text-slate-400 font-mono mb-1">
+                          Moving Average Lookback:
+                        </label>
+                        <select
+                          value={maLookbackDays}
+                          onChange={(e) => setMaLookbackDays(Number(e.target.value))}
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+                        >
+                          <option value={10}>10-Day SMA (Fast)</option>
+                          <option value={20}>20-Day SMA (Standard)</option>
+                          <option value={50}>50-Day SMA (Swing)</option>
+                          <option value={200}>200-Day SMA (Macro)</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1702,22 +2564,58 @@ export const AlertsPage: React.FC = () => {
                 </div>
               </div>
 
+              {/* Optional Inline Save as Template */}
+              {showModalSaveTemplate && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <label className="block text-[11px] font-mono text-slate-600 dark:text-slate-300 font-semibold">
+                    Save this configuration into Alert Templates Library:
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Template name (e.g. My Volatility Spike 4%)"
+                      value={modalTemplateName}
+                      onChange={(e) => setModalTemplateName(e.target.value)}
+                      className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-900 dark:text-white text-xs focus:outline-none focus:border-cyan-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveTemplateFromModal}
+                      disabled={!modalTemplateName.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Save Template
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Action Buttons */}
-              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800/80">
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800/80">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 rounded-xl text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer font-medium"
+                  onClick={() => setShowModalSaveTemplate((prev) => !prev)}
+                  className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-cyan-500 font-mono text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
                 >
-                  Cancel
+                  <BookmarkPlus className="w-3.5 h-3.5 text-cyan-500" />
+                  <span>{showModalSaveTemplate ? 'Hide Template Save' : 'Save as Template'}</span>
                 </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold cursor-pointer transition-colors shadow-sm flex items-center gap-1.5"
-                >
-                  <Smartphone className="w-4 h-4" />
-                  <span>Arm Automated Alert</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddModal(false)}
+                    className="px-4 py-2 rounded-xl text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer font-medium"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold cursor-pointer transition-colors shadow-sm flex items-center gap-1.5"
+                  >
+                    <Smartphone className="w-4 h-4" />
+                    <span>Arm Automated Alert</span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>

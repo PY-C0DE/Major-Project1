@@ -9,6 +9,18 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { FxProvider } from './context/FxContext';
 import { api } from './services/api';
 import {
+  dispatchBrowserNotification,
+  evaluateMeanReversionTrigger,
+  evaluatePriceAlertTrigger,
+  getBrowserNotificationPermission,
+  isMeanReversionAlertRule,
+  isPriceAlertRule,
+  playAlertSound,
+  readAlertSoundPreferences,
+  recordTriggeredAlert,
+  shouldTriggerWithCooldown
+} from './utils/alertNotifications';
+import {
   LayoutDashboard,
   LineChart,
   Briefcase,
@@ -221,6 +233,127 @@ function AppContent() {
       setGuideModalOpen(true);
     }
   };
+
+  // Background price alert surveillance when authenticated outside AlertsPage
+  useEffect(() => {
+    if (!isAuthenticated || activeTab === 'alerts') return;
+    let cancelled = false;
+
+    const checkBackgroundPriceAlerts = async () => {
+      try {
+        const rules = await api.getAlerts();
+        if (cancelled) return;
+        const enabledPriceAlerts = rules.filter(
+          (a) => a.enabled && (isPriceAlertRule(a) || isMeanReversionAlertRule(a)) && a.ticker && a.ticker !== 'ALL'
+        );
+        if (enabledPriceAlerts.length === 0) return;
+
+        const uniqueTickers = Array.from(new Set(enabledPriceAlerts.map((a) => a.ticker.toUpperCase())));
+        const meanRevPairs = Array.from(
+          new Map(
+            enabledPriceAlerts
+              .filter(isMeanReversionAlertRule)
+              .map((a) => {
+                const sym = a.ticker.toUpperCase();
+                const lookback = a.maLookbackDays || 20;
+                return [`${sym}:${lookback}`, { sym, lookback }];
+              })
+          ).values()
+        );
+        const quotes: Record<string, Awaited<ReturnType<typeof api.getQuote>>> = {};
+        const smas: Record<string, number> = {};
+        await Promise.all([
+          ...uniqueTickers.map(async (sym) => {
+            try {
+              const q = await api.getQuote(sym);
+              if (q && Number.isFinite(q.price)) quotes[sym] = q;
+            } catch {
+              // Skip transient quote error
+            }
+          }),
+          ...meanRevPairs.map(async ({ sym, lookback }) => {
+            try {
+              const bars = await api.getHistory(sym, Math.max(lookback + 15, 45));
+              if (Array.isArray(bars) && bars.length > 0) {
+                const slice = bars.slice(-lookback).map((b) => b.close).filter(Number.isFinite);
+                if (slice.length > 0) {
+                  const sma = slice.reduce((acc, v) => acc + v, 0) / slice.length;
+                  if (sma > 0) smas[`${sym}:${lookback}`] = sma;
+                }
+              }
+            } catch {
+              // Skip transient history error
+            }
+          })
+        ]);
+        if (cancelled) return;
+
+        const soundPrefs = readAlertSoundPreferences();
+        const isMutedInProfile = user?.notifications?.muteSoundAlerts === true;
+        const canPlaySound = soundPrefs.soundEnabled && !isMutedInProfile;
+        const browserPermission = getBrowserNotificationPermission();
+        const nowMs = Date.now();
+
+        for (const alertRule of enabledPriceAlerts) {
+          const sym = alertRule.ticker.toUpperCase();
+          const quote = quotes[sym];
+          if (!quote) continue;
+
+          const evalRes = isMeanReversionAlertRule(alertRule)
+            ? (() => {
+                const lookback = alertRule.maLookbackDays || 20;
+                const sma = smas[`${sym}:${lookback}`];
+                return sma ? evaluateMeanReversionTrigger(alertRule, quote, sma) : { triggered: false, message: '', severity: 'Warning' as const };
+              })()
+            : evaluatePriceAlertTrigger(alertRule, quote);
+
+          if (!evalRes.triggered) continue;
+
+          const cooldownKey = isMeanReversionAlertRule(alertRule)
+            ? `${alertRule.id}:${alertRule.maDeviationPct ?? alertRule.threshold ?? 4}:${alertRule.maLookbackDays || 20}`
+            : `${alertRule.id}:${alertRule.threshold ?? alertRule.percentChangeThreshold ?? ''}`;
+          if (!shouldTriggerWithCooldown(cooldownKey, nowMs, false)) continue;
+
+          let soundPlayed = false;
+          if (canPlaySound) {
+            const chosenTone = alertRule.type === 'price_below' ? 'urgent' : soundPrefs.tone;
+            const res = await playAlertSound(chosenTone, soundPrefs.volume);
+            soundPlayed = res.played;
+          }
+
+          let desktopNotified = false;
+          if (soundPrefs.desktopNotificationsEnabled && browserPermission === 'granted') {
+            desktopNotified = dispatchBrowserNotification(
+              isMeanReversionAlertRule(alertRule)
+                ? `AlphaQuant Mean Reversion: ${alertRule.ticker}`
+                : `AlphaQuant Price Alert: ${alertRule.ticker}`,
+              evalRes.message,
+              `alphaquant-alert-${alertRule.id}`
+            );
+          }
+
+          recordTriggeredAlert({
+            alertId: alertRule.id,
+            ticker: alertRule.ticker,
+            message: evalRes.message,
+            severity: evalRes.severity,
+            soundPlayed,
+            desktopNotified
+          });
+        }
+      } catch {
+        // Silent background monitor resilience
+      }
+    };
+
+    const initialTimer = setTimeout(checkBackgroundPriceAlerts, 3000);
+    const interval = setInterval(checkBackgroundPriceAlerts, 30000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [isAuthenticated, activeTab, user?.notifications?.muteSoundAlerts]);
 
   // Ensure window never retains horizontal scroll displacement across tabs
   useEffect(() => {

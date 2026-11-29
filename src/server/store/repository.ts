@@ -202,7 +202,8 @@ export const defaultUser: UserAccount = {
     emailAlerts: true,
     regimeShifts: true,
     driftWarnings: true,
-    marketOpenSummary: false
+    marketOpenSummary: false,
+    muteSoundAlerts: false
   }
 };
 
@@ -692,7 +693,8 @@ export class InMemoryRepository implements DatabaseRepository {
         emailAlerts: true,
         regimeShifts: true,
         driftWarnings: true,
-        marketOpenSummary: false
+        marketOpenSummary: false,
+        muteSoundAlerts: false
       }
     };
     return this.createUser(newUser);
@@ -1352,7 +1354,8 @@ export class PostgresRepository implements DatabaseRepository {
         emailAlerts: true,
         regimeShifts: true,
         driftWarnings: true,
-        marketOpenSummary: false
+        marketOpenSummary: false,
+        muteSoundAlerts: false
       }
     };
   }
@@ -1503,7 +1506,8 @@ export class PostgresRepository implements DatabaseRepository {
             emailAlerts: true,
             regimeShifts: true,
             driftWarnings: true,
-            marketOpenSummary: false
+            marketOpenSummary: false,
+            muteSoundAlerts: false
           }
         })
         .onConflictDoUpdate({

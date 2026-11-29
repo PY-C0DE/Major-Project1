@@ -77,7 +77,8 @@ export const profileUpdateSchema = z
         emailAlerts: z.boolean().optional(),
         regimeShifts: z.boolean().optional(),
         driftWarnings: z.boolean().optional(),
-        marketOpenSummary: z.boolean().optional()
+        marketOpenSummary: z.boolean().optional(),
+        muteSoundAlerts: z.boolean().optional()
       })
       .optional()
   })
@@ -153,7 +154,8 @@ export const createAlertSchema = z
       'sentiment_shift',
       'var_exceeded',
       'volatility_spike',
-      'rsi_cross'
+      'rsi_cross',
+      'mean_reversion'
     ]),
     label: z.string({ message: 'Ticker, type, and label are required.' }).trim().min(1, 'Label is required.').max(200)
   })

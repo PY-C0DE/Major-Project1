@@ -5,7 +5,7 @@
  * Includes theme toggle (Dark / Light mode) and authentication controls.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Search,
   User,
@@ -39,6 +39,11 @@ import { useFx, HOME_CURRENCY_OPTIONS } from '../context/FxContext';
 import { LanguageDropdown } from './LanguageDropdown';
 import { AvatarModal } from './AvatarModal';
 import { CompanySearchCombobox } from './CompanySearchCombobox';
+import {
+  countUnacknowledgedTriggeredAlerts,
+  readTriggeredAlertHistory,
+  subscribeTriggeredAlertHistory
+} from '../utils/alertNotifications';
 import avatarImg from '../assets/images/avatar_lead_quant_1791318574843.jpg';
 
 interface NavbarProps {
@@ -75,6 +80,16 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showAvatarModal, setShowAvatarModal] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [unacknowledgedAlertsCount, setUnacknowledgedAlertsCount] = useState<number>(() =>
+    countUnacknowledgedTriggeredAlerts(readTriggeredAlertHistory())
+  );
+
+  useEffect(() => {
+    setUnacknowledgedAlertsCount(countUnacknowledgedTriggeredAlerts(readTriggeredAlertHistory()));
+    return subscribeTriggeredAlertHistory((events) => {
+      setUnacknowledgedAlertsCount(countUnacknowledgedTriggeredAlerts(events));
+    });
+  }, []);
 
   const popularTickers = [
     { ticker: 'RELIANCE.NS', name: 'Reliance Industries' },
@@ -310,6 +325,31 @@ export const Navbar: React.FC<NavbarProps> = ({
           {/* User state & Actions */}
           {isAuthenticated && user ? (
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('alerts')}
+                title={
+                  unacknowledgedAlertsCount > 0
+                    ? `Alerts (${unacknowledgedAlertsCount} unacknowledged)`
+                    : 'Open Alert Manager'
+                }
+                aria-label="Open Alerts"
+                className={`relative p-1.5 sm:p-2 rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                  activeTab === 'alerts'
+                    ? 'bg-cyan-50 dark:bg-cyan-950/60 border-cyan-300 dark:border-cyan-700 text-cyan-600 dark:text-cyan-400'
+                    : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Bell className={`w-4 h-4 ${unacknowledgedAlertsCount > 0 ? 'text-amber-500' : ''}`} />
+                {unacknowledgedAlertsCount > 0 && (
+                  <span
+                    aria-label={`${unacknowledgedAlertsCount} unacknowledged alerts`}
+                    className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center ring-2 ring-white dark:ring-slate-950 tabular-nums"
+                  >
+                    {unacknowledgedAlertsCount > 9 ? '9+' : unacknowledgedAlertsCount}
+                  </span>
+                )}
+              </button>
               {user.isDemoUser && (
                 <span className="hidden 2xl:inline text-[10px] font-mono text-cyan-700 dark:text-cyan-400 bg-cyan-50 dark:bg-cyan-950/60 border border-cyan-200 dark:border-cyan-800/40 rounded px-2 py-0.5 whitespace-nowrap shrink-0">
                   Demo Mode
@@ -448,10 +488,17 @@ export const Navbar: React.FC<NavbarProps> = ({
                           className="w-full text-left px-3.5 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
                         >
                           <span className="flex items-center gap-2.5">
-                            <Bell className="w-4 h-4 text-purple-500" />
+                            <span className="relative inline-flex">
+                              <Bell className={`w-4 h-4 ${unacknowledgedAlertsCount > 0 ? 'text-amber-500' : 'text-purple-500'}`} />
+                              {unacknowledgedAlertsCount > 0 && (
+                                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500" />
+                              )}
+                            </span>
                             <span>Alert Rules</span>
                           </span>
-                          <span className="text-[10px] text-slate-400 font-mono">Rules</span>
+                          <span className={`text-[10px] font-mono ${unacknowledgedAlertsCount > 0 ? 'px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold' : 'text-slate-400'}`}>
+                            {unacknowledgedAlertsCount > 0 ? `${unacknowledgedAlertsCount} New` : 'Rules'}
+                          </span>
                         </button>
                       </div>
 
@@ -847,10 +894,17 @@ export const Navbar: React.FC<NavbarProps> = ({
                   }`}
                 >
                   <span className="flex items-center gap-2.5">
-                    <Bell className="w-4 h-4 text-amber-500" />
+                    <span className="relative inline-flex">
+                      <Bell className="w-4 h-4 text-amber-500" />
+                      {unacknowledgedAlertsCount > 0 && (
+                        <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                      )}
+                    </span>
                     <span>Alerts Manager</span>
                   </span>
-                  <span className="text-[10px] text-slate-400 font-mono">Live</span>
+                  <span className={`text-[10px] font-mono ${unacknowledgedAlertsCount > 0 ? 'px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold' : 'text-slate-400'}`}>
+                    {unacknowledgedAlertsCount > 0 ? `${unacknowledgedAlertsCount} New` : 'Live'}
+                  </span>
                 </button>
 
                 <button

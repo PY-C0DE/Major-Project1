@@ -489,7 +489,8 @@ app.post('/api/auth/register', validateBody(registerSchema), async (req: Request
         emailAlerts: true,
         regimeShifts: true,
         driftWarnings: true,
-        marketOpenSummary: false
+        marketOpenSummary: false,
+        muteSoundAlerts: false
       }
     };
 
@@ -609,7 +610,20 @@ app.put('/api/auth/profile', authenticateToken, validateBody(profileUpdateSchema
     if (preferredTicker !== undefined) updates.preferredTicker = String(preferredTicker).trim().toUpperCase();
     if (confidenceLevel !== undefined) updates.confidenceLevel = confidenceLevel;
     if (twoFactorEnabled !== undefined) updates.twoFactorEnabled = twoFactorEnabled;
-    if (notifications !== undefined) updates.notifications = notifications;
+    if (notifications !== undefined) {
+      const existingUser = await db.getUserById(userId);
+      const baseNotifications = existingUser?.notifications ?? {
+        emailAlerts: true,
+        regimeShifts: true,
+        driftWarnings: true,
+        marketOpenSummary: false,
+        muteSoundAlerts: false
+      };
+      updates.notifications = {
+        ...baseNotifications,
+        ...notifications
+      };
+    }
 
     const updated = await db.updateUser(userId, updates);
     if (!updated) {
@@ -2503,6 +2517,8 @@ app.post('/api/alerts', authenticateToken, validateBody(createAlertSchema), asyn
     type,
     threshold,
     percentChangeThreshold,
+    maLookbackDays,
+    maDeviationPct,
     direction,
     basePrice,
     label,
@@ -2535,6 +2551,8 @@ app.post('/api/alerts', authenticateToken, validateBody(createAlertSchema), asyn
     type,
     threshold: threshold !== undefined && threshold !== '' ? parseFloat(threshold) : undefined,
     percentChangeThreshold: percentChangeThreshold !== undefined && percentChangeThreshold !== '' ? parseFloat(percentChangeThreshold) : undefined,
+    maLookbackDays: maLookbackDays ? parseInt(maLookbackDays, 10) : undefined,
+    maDeviationPct: maDeviationPct !== undefined && maDeviationPct !== '' ? parseFloat(maDeviationPct) : undefined,
     direction: direction || (type === 'price_above' ? 'above' : type === 'price_below' ? 'below' : 'above'),
     basePrice: basePrice ? parseFloat(basePrice) : undefined,
     label,
@@ -2552,7 +2570,7 @@ app.post('/api/alerts', authenticateToken, validateBody(createAlertSchema), asyn
     volatilityThresholdPct: volatilityThresholdPct !== undefined && volatilityThresholdPct !== '' ? parseFloat(volatilityThresholdPct) : undefined,
     volatilityLookbackDays: volatilityLookbackDays ? parseInt(volatilityLookbackDays, 10) : undefined,
     volatilityMetric: volatilityMetric || undefined,
-    riskCategory: riskCategory || (type === 'var_exceeded' ? 'Value-at-Risk (VaR)' : type === 'volatility_spike' ? 'Volatility Surge' : type === 'rsi_cross' ? 'RSI Momentum' : undefined),
+    riskCategory: riskCategory || (type === 'var_exceeded' ? 'Value-at-Risk (VaR)' : type === 'volatility_spike' ? 'Volatility Surge' : type === 'rsi_cross' ? 'RSI Momentum' : type === 'mean_reversion' ? 'Price & Technical' : undefined),
     riskSeverity: riskSeverity || (type === 'var_exceeded' || type === 'volatility_spike' ? 'High Risk' : undefined),
     currentMetricValue: currentMetricValue !== undefined && currentMetricValue !== '' ? parseFloat(currentMetricValue) : undefined,
     // RSI Technical Momentum Fields

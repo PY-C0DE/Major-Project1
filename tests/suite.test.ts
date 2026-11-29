@@ -29,11 +29,35 @@ import { optimizePortfolioHoldings } from '../src/server/math/portfolioOptimizer
 import { DEFAULT_CONFORMAL_CONFIDENCE } from '../src/shared/modelConfig';
 import { buildAuditCsv } from '../src/shared/auditExport';
 import {
+  acknowledgeAllTriggeredAlerts,
+  acknowledgeTriggeredAlert,
+  canToggleAlertRules,
+  clearTriggerCooldowns,
+  clearTriggeredAlertHistory,
+  countTriggeredToday,
+  countUnacknowledgedTriggeredAlerts,
   DEFAULT_ALERT_SOUND_PREFS,
+  evaluateMeanReversionTrigger,
   evaluatePriceAlertTrigger,
+  isMeanReversionAlertRule,
   isPriceAlertRule,
-  readAlertSoundPreferences
+  readAlertSoundPreferences,
+  readTriggeredAlertHistory,
+  recordTriggeredAlert,
+  setGlobalSoundMuted,
+  shouldTriggerWithCooldown,
+  subscribeAlertSoundPreferences,
+  subscribeTriggeredAlertHistory
 } from '../src/utils/alertNotifications';
+import {
+  BUILTIN_ALERT_TEMPLATES,
+  buildAlertPayloadFromTemplate,
+  deleteCustomAlertTemplate,
+  readAlertTemplates,
+  saveCustomAlertTemplate,
+  subscribeAlertTemplates
+} from '../src/utils/alertTemplates';
+import { createAlertSchema, profileUpdateSchema } from '../src/server/middleware/validation';
 import { AlertRule, DailyHitRecord, HistoricalBar, PortfolioHolding, isConformalPredictionAvailable } from '../src/types';
 
 const TEST_JWT_SECRET = 'test-jwt-secret-key-at-least-32-characters-long';
@@ -940,5 +964,319 @@ describe('Audible Stock Price Alert Evaluation & Sound Preferences', () => {
 
     // Non-browser environment falls back cleanly to default sound prefs
     assert.deepEqual(readAlertSoundPreferences(), DEFAULT_ALERT_SOUND_PREFS);
+  });
+
+  it('gates alert rule toggling until browser notification permission is requested and propagates global sound mute state', () => {
+    assert.equal(canToggleAlertRules('default'), false);
+    assert.equal(canToggleAlertRules('granted'), true);
+    assert.equal(canToggleAlertRules('denied'), true);
+    assert.equal(canToggleAlertRules('unsupported'), true);
+
+    const parsed = profileUpdateSchema.safeParse({
+      notifications: { muteSoundAlerts: true }
+    });
+    assert.equal(parsed.success, true);
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevCustomEvent = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+    const storageMap = new Map<string, string>();
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+    class MockCustomEvent<T = unknown> {
+      type: string;
+      detail: T;
+      constructor(type: string, init?: { detail?: T }) {
+        this.type = type;
+        this.detail = init?.detail as T;
+      }
+    }
+
+    (globalThis as { CustomEvent?: unknown }).CustomEvent = MockCustomEvent;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        }
+      },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent: (ev: { type: string }) => {
+        listeners.get(ev.type)?.forEach((fn) => fn(ev));
+        return true;
+      }
+    };
+
+    try {
+      const observedSoundStates: boolean[] = [];
+      const unsubscribe = subscribeAlertSoundPreferences((prefs) => {
+        observedSoundStates.push(prefs.soundEnabled);
+      });
+
+      const mutedPrefs = setGlobalSoundMuted(true);
+      assert.equal(mutedPrefs.soundEnabled, false);
+      assert.equal(readAlertSoundPreferences().soundEnabled, false);
+
+      const unmutedPrefs = setGlobalSoundMuted(false);
+      assert.equal(unmutedPrefs.soundEnabled, true);
+      assert.equal(readAlertSoundPreferences().soundEnabled, true);
+
+      assert.deepEqual(observedSoundStates, [false, true]);
+      unsubscribe();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      (globalThis as { CustomEvent?: unknown }).CustomEvent = prevCustomEvent;
+    }
+  });
+
+  it('tracks triggered alerts today, unacknowledged counts, acknowledgments, and cooldown deduplication', () => {
+    clearTriggerCooldowns();
+    assert.equal(shouldTriggerWithCooldown('rule-1:3000', 1000, false), true);
+    assert.equal(shouldTriggerWithCooldown('rule-1:3000', 2000, false), false);
+    assert.equal(shouldTriggerWithCooldown('rule-1:3000', 2000, true), true);
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevCustomEvent = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+    const storageMap = new Map<string, string>();
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+    class MockCustomEvent<T = unknown> {
+      type: string;
+      detail: T;
+      constructor(type: string, init?: { detail?: T }) {
+        this.type = type;
+        this.detail = init?.detail as T;
+      }
+    }
+
+    (globalThis as { CustomEvent?: unknown }).CustomEvent = MockCustomEvent;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        }
+      },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent: (ev: { type: string }) => {
+        listeners.get(ev.type)?.forEach((fn) => fn(ev));
+        return true;
+      }
+    };
+
+    try {
+      const observedUnackCounts: number[] = [];
+      const unsubscribe = subscribeTriggeredAlertHistory((events) => {
+        observedUnackCounts.push(countUnacknowledgedTriggeredAlerts(events));
+      });
+
+      const todayIso = new Date(2026, 10, 29, 10, 15, 0).toISOString();
+      const yesterdayIso = new Date(2026, 10, 28, 15, 0, 0).toISOString();
+      const refToday = new Date(2026, 10, 29, 12, 0, 0);
+
+      recordTriggeredAlert({
+        id: 'ev-yesterday',
+        alertId: 'a-0',
+        ticker: 'TCS.NS',
+        message: 'Yesterday move',
+        severity: 'Warning',
+        triggeredAt: yesterdayIso,
+        soundPlayed: false,
+        desktopNotified: false,
+        acknowledged: true
+      });
+      recordTriggeredAlert({
+        id: 'ev-1',
+        alertId: 'a-1',
+        ticker: 'RELIANCE.NS',
+        message: 'Price breakout',
+        severity: 'High Risk',
+        triggeredAt: todayIso,
+        soundPlayed: true,
+        desktopNotified: true
+      });
+      recordTriggeredAlert({
+        id: 'ev-2',
+        alertId: 'a-2',
+        ticker: 'NVDA',
+        message: 'Stop-loss hit',
+        severity: 'Critical Tail Risk',
+        triggeredAt: todayIso,
+        soundPlayed: true,
+        desktopNotified: false
+      });
+
+      const history = readTriggeredAlertHistory();
+      assert.equal(history.length, 3);
+      assert.equal(countTriggeredToday(history, refToday), 2);
+      assert.equal(countUnacknowledgedTriggeredAlerts(history), 2);
+
+      const afterSingleAck = acknowledgeTriggeredAlert('ev-1');
+      assert.equal(countUnacknowledgedTriggeredAlerts(afterSingleAck), 1);
+
+      const afterAllAck = acknowledgeAllTriggeredAlerts();
+      assert.equal(countUnacknowledgedTriggeredAlerts(afterAllAck), 0);
+
+      clearTriggeredAlertHistory();
+      assert.equal(readTriggeredAlertHistory().length, 0);
+      assert.deepEqual(observedUnackCounts, [0, 1, 2, 1, 0, 0]);
+
+      unsubscribe();
+      clearTriggerCooldowns();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      (globalThis as { CustomEvent?: unknown }).CustomEvent = prevCustomEvent;
+    }
+  });
+
+  it('provides built-in Volatility Spike & Mean Reversion templates, supports saving/deleting custom templates, and evaluates Mean Reversion triggers', () => {
+    const volSpikeTpl = BUILTIN_ALERT_TEMPLATES.find((t) => t.name === 'Volatility Spike');
+    const meanRevTpl = BUILTIN_ALERT_TEMPLATES.find((t) => t.name === 'Mean Reversion');
+
+    assert.ok(volSpikeTpl, 'Built-in Volatility Spike template must exist');
+    assert.equal(volSpikeTpl.alertType, 'percentage_change');
+    assert.equal(volSpikeTpl.isBuiltIn, true);
+
+    assert.ok(meanRevTpl, 'Built-in Mean Reversion template must exist');
+    assert.equal(meanRevTpl.alertType, 'mean_reversion');
+    assert.equal(meanRevTpl.maLookbackDays, 20);
+    assert.equal(meanRevTpl.isBuiltIn, true);
+
+    const volPayload = buildAlertPayloadFromTemplate(volSpikeTpl, 'nvda');
+    assert.equal(volPayload.ticker, 'NVDA');
+    assert.equal(volPayload.type, 'percentage_change');
+    assert.equal(volPayload.percentChangeThreshold, 3.5);
+
+    const meanRevPayload = buildAlertPayloadFromTemplate(meanRevTpl, 'reliance.ns');
+    assert.equal(meanRevPayload.ticker, 'RELIANCE.NS');
+    assert.equal(meanRevPayload.type, 'mean_reversion');
+    assert.equal(meanRevPayload.maLookbackDays, 20);
+    assert.equal(meanRevPayload.maDeviationPct, 4.0);
+
+    const schemaCheck = createAlertSchema.safeParse(meanRevPayload);
+    assert.equal(schemaCheck.success, true, 'createAlertSchema must accept mean_reversion payload');
+
+    const meanRule: AlertRule = {
+      id: 'mr-1',
+      ticker: 'RELIANCE.NS',
+      type: 'mean_reversion',
+      threshold: 4.0,
+      maLookbackDays: 20,
+      maDeviationPct: 4.0,
+      label: 'Mean Reversion test',
+      enabled: true,
+      createdAt: '2026-11-29T00:00:00.000Z'
+    };
+    assert.equal(isMeanReversionAlertRule(meanRule), true);
+
+    // 20D SMA = 1000, live price = 1045 -> +4.5% deviation >= 4.0% triggers
+    const mrTriggered = evaluateMeanReversionTrigger(
+      meanRule,
+      { ticker: 'RELIANCE.NS', price: 1045, currency: 'INR' },
+      1000
+    );
+    assert.equal(mrTriggered.triggered, true);
+    assert.ok(Math.abs((mrTriggered.deviationPct ?? 0) - 4.5) < 1e-6);
+    assert.match(mrTriggered.message, /20D SMA/);
+
+    // Negative deviation <= -4.0% triggers too
+    const mrNegativeTriggered = evaluateMeanReversionTrigger(
+      meanRule,
+      { ticker: 'RELIANCE.NS', price: 950, currency: 'INR' },
+      1000
+    );
+    assert.equal(mrNegativeTriggered.triggered, true);
+
+    // Inside ±4.0% band stays silent
+    const mrSilent = evaluateMeanReversionTrigger(
+      meanRule,
+      { ticker: 'RELIANCE.NS', price: 1020, currency: 'INR' },
+      1000
+    );
+    assert.equal(mrSilent.triggered, false);
+
+    // Verify custom template persistence & built-in deletion guard
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevCustomEvent = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+    const storageMap = new Map<string, string>();
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+    class MockCustomEvent<T = unknown> {
+      type: string;
+      detail: T;
+      constructor(type: string, init?: { detail?: T }) {
+        this.type = type;
+        this.detail = init?.detail as T;
+      }
+    }
+
+    (globalThis as { CustomEvent?: unknown }).CustomEvent = MockCustomEvent;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        }
+      },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent: (ev: { type: string }) => {
+        listeners.get(ev.type)?.forEach((fn) => fn(ev));
+        return true;
+      }
+    };
+
+    try {
+      const counts: number[] = [];
+      const unsub = subscribeAlertTemplates((list) => counts.push(list.length));
+
+      const afterSave = saveCustomAlertTemplate({
+        name: 'Earnings Gap Custom',
+        description: 'Custom +/- 5% spike move',
+        category: 'PRICE',
+        alertType: 'percentage_change',
+        threshold: '5.0',
+        percentChangeThreshold: 5.0,
+        riskSeverity: 'High Risk'
+      });
+
+      const saved = afterSave.find((t) => t.name === 'Earnings Gap Custom');
+      assert.ok(saved && !saved.isBuiltIn);
+      assert.equal(afterSave.length, BUILTIN_ALERT_TEMPLATES.length + 1);
+
+      // Deleting a built-in template ID must keep built-ins intact
+      const afterBuiltinDelete = deleteCustomAlertTemplate(volSpikeTpl.id);
+      assert.ok(afterBuiltinDelete.some((t) => t.id === volSpikeTpl.id));
+
+      // Deleting the custom template removes it
+      const afterCustomDelete = deleteCustomAlertTemplate(saved.id);
+      assert.equal(afterCustomDelete.length, BUILTIN_ALERT_TEMPLATES.length);
+      assert.equal(readAlertTemplates().length, BUILTIN_ALERT_TEMPLATES.length);
+      assert.deepEqual(counts, [
+        BUILTIN_ALERT_TEMPLATES.length + 1,
+        BUILTIN_ALERT_TEMPLATES.length + 1,
+        BUILTIN_ALERT_TEMPLATES.length
+      ]);
+      unsub();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      (globalThis as { CustomEvent?: unknown }).CustomEvent = prevCustomEvent;
+    }
   });
 });

@@ -17,6 +17,7 @@ export const DEFAULT_ALERT_SOUND_PREFS: AlertSoundPreferences = {
 };
 
 const STORAGE_KEY = 'alphaquant_alert_sound_prefs_v1';
+export const ALERT_SOUND_PREFS_EVENT = 'alphaquant:alert-sound-prefs-changed';
 
 export function readAlertSoundPreferences(): AlertSoundPreferences {
   try {
@@ -53,9 +54,221 @@ export function writeAlertSoundPreferences(prefs: AlertSoundPreferences): void {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
     }
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent<AlertSoundPreferences>(ALERT_SOUND_PREFS_EVENT, { detail: prefs }));
+    }
   } catch {
     // Ignore storage quota / private mode failures
   }
+}
+
+export function setGlobalSoundMuted(muted: boolean): AlertSoundPreferences {
+  const current = readAlertSoundPreferences();
+  const next: AlertSoundPreferences = {
+    ...current,
+    soundEnabled: !muted
+  };
+  writeAlertSoundPreferences(next);
+  return next;
+}
+
+export function subscribeAlertSoundPreferences(
+  listener: (prefs: AlertSoundPreferences) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {};
+  }
+  const onCustom = (event: Event) => {
+    const customEvent = event as CustomEvent<AlertSoundPreferences>;
+    listener(customEvent.detail ?? readAlertSoundPreferences());
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === STORAGE_KEY) {
+      listener(readAlertSoundPreferences());
+    }
+  };
+  window.addEventListener(ALERT_SOUND_PREFS_EVENT, onCustom);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(ALERT_SOUND_PREFS_EVENT, onCustom);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+export function canToggleAlertRules(permission: BrowserNotificationPermissionState): boolean {
+  return permission !== 'default';
+}
+
+export interface TriggeredAlertEvent {
+  id: string;
+  alertId: string;
+  ticker: string;
+  message: string;
+  severity: 'Warning' | 'High Risk' | 'Critical Tail Risk';
+  triggeredAt: string;
+  soundPlayed: boolean;
+  desktopNotified: boolean;
+  acknowledged: boolean;
+  isSimulation?: boolean;
+}
+
+export const TRIGGERED_ALERTS_STORAGE_KEY = 'alphaquant_triggered_alerts_v1';
+export const TRIGGERED_ALERTS_EVENT = 'alphaquant:triggered-alerts-changed';
+export const ALERT_RETRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_TRIGGERED_HISTORY = 50;
+
+const sharedTriggerCooldowns = new Map<string, number>();
+
+export function shouldTriggerWithCooldown(
+  cooldownKey: string,
+  nowMs = Date.now(),
+  force = false
+): boolean {
+  if (force) {
+    sharedTriggerCooldowns.set(cooldownKey, nowMs);
+    return true;
+  }
+  const lastFired = sharedTriggerCooldowns.get(cooldownKey);
+  if (lastFired !== undefined && nowMs - lastFired < ALERT_RETRIGGER_COOLDOWN_MS) {
+    return false;
+  }
+  sharedTriggerCooldowns.set(cooldownKey, nowMs);
+  return true;
+}
+
+export function clearTriggerCooldowns(): void {
+  sharedTriggerCooldowns.clear();
+}
+
+export function isSameLocalCalendarDay(
+  isoTimestamp: string,
+  referenceDate = new Date()
+): boolean {
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return (
+    parsed.getFullYear() === referenceDate.getFullYear() &&
+    parsed.getMonth() === referenceDate.getMonth() &&
+    parsed.getDate() === referenceDate.getDate()
+  );
+}
+
+export function countTriggeredToday(
+  events: TriggeredAlertEvent[],
+  referenceDate = new Date()
+): number {
+  return events.filter((ev) => isSameLocalCalendarDay(ev.triggeredAt, referenceDate)).length;
+}
+
+export function countUnacknowledgedTriggeredAlerts(events: TriggeredAlertEvent[]): number {
+  return events.filter((ev) => !ev.acknowledged).length;
+}
+
+export function readTriggeredAlertHistory(): TriggeredAlertEvent[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return [];
+    }
+    const raw = window.localStorage.getItem(TRIGGERED_ALERTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && typeof item.id === 'string' && typeof item.ticker === 'string')
+      .map((item) => ({
+        id: String(item.id),
+        alertId: String(item.alertId || ''),
+        ticker: String(item.ticker),
+        message: String(item.message || ''),
+        severity:
+          item.severity === 'Critical Tail Risk' || item.severity === 'High Risk'
+            ? item.severity
+            : 'Warning',
+        triggeredAt: String(item.triggeredAt || new Date().toISOString()),
+        soundPlayed: Boolean(item.soundPlayed),
+        desktopNotified: Boolean(item.desktopNotified),
+        acknowledged: Boolean(item.acknowledged),
+        isSimulation: Boolean(item.isSimulation)
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function writeTriggeredAlertHistory(events: TriggeredAlertEvent[]): void {
+  const trimmed = events.slice(0, MAX_TRIGGERED_HISTORY);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(TRIGGERED_ALERTS_STORAGE_KEY, JSON.stringify(trimmed));
+    }
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent<TriggeredAlertEvent[]>(TRIGGERED_ALERTS_EVENT, { detail: trimmed }));
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+export function recordTriggeredAlert(
+  event: Omit<TriggeredAlertEvent, 'id' | 'triggeredAt' | 'acknowledged'> & {
+    id?: string;
+    triggeredAt?: string;
+    acknowledged?: boolean;
+  }
+): TriggeredAlertEvent[] {
+  const entry: TriggeredAlertEvent = {
+    ...event,
+    id: event.id || `${event.alertId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    triggeredAt: event.triggeredAt || new Date().toISOString(),
+    acknowledged: event.acknowledged ?? false
+  };
+  const next = [entry, ...readTriggeredAlertHistory()].slice(0, MAX_TRIGGERED_HISTORY);
+  writeTriggeredAlertHistory(next);
+  return next;
+}
+
+export function acknowledgeTriggeredAlert(eventId: string): TriggeredAlertEvent[] {
+  const next = readTriggeredAlertHistory().map((ev) =>
+    ev.id === eventId ? { ...ev, acknowledged: true } : ev
+  );
+  writeTriggeredAlertHistory(next);
+  return next;
+}
+
+export function acknowledgeAllTriggeredAlerts(): TriggeredAlertEvent[] {
+  const next = readTriggeredAlertHistory().map((ev) =>
+    ev.acknowledged ? ev : { ...ev, acknowledged: true }
+  );
+  writeTriggeredAlertHistory(next);
+  return next;
+}
+
+export function clearTriggeredAlertHistory(): TriggeredAlertEvent[] {
+  writeTriggeredAlertHistory([]);
+  return [];
+}
+
+export function subscribeTriggeredAlertHistory(
+  listener: (events: TriggeredAlertEvent[]) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {};
+  }
+  const onCustom = (event: Event) => {
+    const customEvent = event as CustomEvent<TriggeredAlertEvent[]>;
+    listener(customEvent.detail ?? readTriggeredAlertHistory());
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === TRIGGERED_ALERTS_STORAGE_KEY) {
+      listener(readTriggeredAlertHistory());
+    }
+  };
+  window.addEventListener(TRIGGERED_ALERTS_EVENT, onCustom);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(TRIGGERED_ALERTS_EVENT, onCustom);
+    window.removeEventListener('storage', onStorage);
+  };
 }
 
 export interface PriceAlertTriggerResult {
@@ -133,6 +346,54 @@ export function evaluatePriceAlertTrigger(
   }
 
   return { triggered: false, message: '', severity: 'Warning' };
+}
+
+export function isMeanReversionAlertRule(alert: AlertRule): boolean {
+  return alert.type === 'mean_reversion';
+}
+
+export function evaluateMeanReversionTrigger(
+  alert: AlertRule,
+  quote: Pick<StockQuote, 'ticker' | 'price' | 'currency'>,
+  movingAveragePrice: number
+): PriceAlertTriggerResult & { deviationPct?: number } {
+  if (
+    !alert.enabled ||
+    alert.type !== 'mean_reversion' ||
+    !quote ||
+    !Number.isFinite(quote.price) ||
+    !Number.isFinite(movingAveragePrice) ||
+    movingAveragePrice <= 0
+  ) {
+    return { triggered: false, message: '', severity: 'Warning' };
+  }
+
+  const targetDeviation = Math.abs(alert.maDeviationPct ?? alert.threshold ?? 4.0);
+  const lookback = alert.maLookbackDays || 20;
+  const deviationPct = ((quote.price - movingAveragePrice) / movingAveragePrice) * 100;
+  const currencyLabel = quote.currency || 'USD';
+  const formattedPrice = `${currencyLabel} ${quote.price.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+  const formattedMa = `${currencyLabel} ${movingAveragePrice.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+
+  if (Math.abs(deviationPct) >= targetDeviation) {
+    const sign = deviationPct >= 0 ? '+' : '';
+    return {
+      triggered: true,
+      severity: alert.riskSeverity || 'Warning',
+      currentPrice: quote.price,
+      thresholdValue: targetDeviation,
+      deviationPct,
+      message: `Mean Reversion signal for ${alert.ticker}: price ${formattedPrice} is ${sign}${deviationPct.toFixed(2)}% from ${lookback}D SMA ${formattedMa} (threshold >= ±${targetDeviation.toFixed(1)}%)`
+    };
+  }
+
+  return { triggered: false, message: '', severity: 'Warning', deviationPct };
 }
 
 let sharedAudioCtx: AudioContext | null = null;
