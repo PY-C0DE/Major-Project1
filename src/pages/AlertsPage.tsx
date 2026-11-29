@@ -9,7 +9,7 @@
  * Fully styled for dark & light mode with zero-pill institutional discipline.
  */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bell,
@@ -38,14 +38,47 @@ import {
   Radio,
   Compass,
   ArrowDownCircle,
-  ArrowUpCircle
+  ArrowUpCircle,
+  Volume2,
+  VolumeX,
+  RefreshCw,
+  BellRing
 } from 'lucide-react';
 import { api } from '../services/api';
-import { AlertRule } from '../types';
+import { AlertRule, StockQuote } from '../types';
 import { DisclaimerBanner } from '../components/DisclaimerBanner';
 import { CompanySearchCombobox } from '../components/CompanySearchCombobox';
+import {
+  AlertSoundPreferences,
+  AlertSoundTone,
+  BrowserNotificationPermissionState,
+  dispatchBrowserNotification,
+  evaluatePriceAlertTrigger,
+  getBrowserNotificationPermission,
+  isPriceAlertRule,
+  playAlertSound,
+  readAlertSoundPreferences,
+  requestBrowserNotificationPermission,
+  unlockAlertAudioContext,
+  writeAlertSoundPreferences
+} from '../utils/alertNotifications';
 
 type FilterCategory = 'ALL' | 'RSI' | 'RISK' | 'PRICE' | 'MODEL';
+
+interface TriggeredAlertEvent {
+  id: string;
+  alertId: string;
+  ticker: string;
+  message: string;
+  severity: 'Warning' | 'High Risk' | 'Critical Tail Risk';
+  triggeredAt: string;
+  soundPlayed: boolean;
+  desktopNotified: boolean;
+  isSimulation?: boolean;
+}
+
+const ALERT_RETRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
+const LIVE_PRICE_POLL_INTERVAL_MS = 30 * 1000;
 
 export const AlertsPage: React.FC = () => {
   const [alerts, setAlerts] = useState<AlertRule[]>([]);
@@ -57,7 +90,23 @@ export const AlertsPage: React.FC = () => {
     message: string;
     severity?: 'Warning' | 'High Risk' | 'Critical Tail Risk';
     isPush?: boolean;
+    soundPlayed?: boolean;
+    desktopNotified?: boolean;
+    audioBlocked?: boolean;
   } | null>(null);
+
+  // Audible & Browser Notification Preferences + Live Surveillance State
+  const [soundPrefs, setSoundPrefs] = useState<AlertSoundPreferences>(() => readAlertSoundPreferences());
+  const [notificationPermission, setNotificationPermission] = useState<BrowserNotificationPermissionState>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [checkingPrices, setCheckingPrices] = useState(false);
+  const [lastPriceCheckAt, setLastPriceCheckAt] = useState<string | null>(null);
+  const [liveQuotesByTicker, setLiveQuotesByTicker] = useState<Record<string, StockQuote>>({});
+  const [triggeredHistory, setTriggeredHistory] = useState<TriggeredAlertEvent[]>([]);
+  const triggeredCooldownRef = useRef<Map<string, number>>(new Map());
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Form Category State
   const [modalCategory, setModalCategory] = useState<'RSI' | 'RISK' | 'PRICE' | 'MODEL'>('RSI');
@@ -137,34 +186,245 @@ export const AlertsPage: React.FC = () => {
     };
   }, [showAddModal]);
 
-  const handleSimulateTrigger = (alert: AlertRule) => {
+  useEffect(() => {
+    writeAlertSoundPreferences(soundPrefs);
+  }, [soundPrefs]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = useCallback(
+    (payload: NonNullable<typeof simulatedAlertToast>) => {
+      setSimulatedAlertToast(payload);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => setSimulatedAlertToast(null), 7000);
+    },
+    []
+  );
+
+  const fireAudibleAndBrowserNotification = useCallback(
+    async (params: {
+      alertId: string;
+      ticker: string;
+      title: string;
+      message: string;
+      severity: 'Warning' | 'High Risk' | 'Critical Tail Risk';
+      isSimulation?: boolean;
+      overrideTone?: AlertSoundTone;
+    }) => {
+      let soundPlayed = false;
+      let blocked = false;
+
+      if (soundPrefs.soundEnabled) {
+        const chosenTone: AlertSoundTone =
+          params.overrideTone ||
+          (params.severity === 'Critical Tail Risk' ? 'urgent' : soundPrefs.tone);
+        const audioRes = await playAlertSound(chosenTone, soundPrefs.volume);
+        soundPlayed = audioRes.played;
+        blocked = audioRes.blockedByAutoplay;
+        setAudioBlocked(audioRes.blockedByAutoplay);
+      }
+
+      let desktopNotified = false;
+      if (soundPrefs.desktopNotificationsEnabled && notificationPermission === 'granted') {
+        desktopNotified = dispatchBrowserNotification(
+          params.title,
+          params.message,
+          `alphaquant-alert-${params.alertId}`
+        );
+      }
+
+      const eventEntry: TriggeredAlertEvent = {
+        id: `${params.alertId}-${Date.now()}`,
+        alertId: params.alertId,
+        ticker: params.ticker,
+        message: params.message,
+        severity: params.severity,
+        triggeredAt: new Date().toISOString(),
+        soundPlayed,
+        desktopNotified,
+        isSimulation: params.isSimulation
+      };
+      setTriggeredHistory((prev) => [eventEntry, ...prev].slice(0, 8));
+
+      showToast({
+        ticker: params.ticker,
+        message: params.message,
+        severity: params.severity,
+        isPush: true,
+        soundPlayed,
+        desktopNotified,
+        audioBlocked: blocked
+      });
+    },
+    [soundPrefs, notificationPermission, showToast]
+  );
+
+  const evaluateLivePriceAlerts = useCallback(
+    async (rules: AlertRule[], forceRetrigger = false) => {
+      const enabledPriceAlerts = rules.filter((a) => a.enabled && isPriceAlertRule(a) && a.ticker && a.ticker !== 'ALL');
+      if (enabledPriceAlerts.length === 0) {
+        setLastPriceCheckAt(new Date().toISOString());
+        return;
+      }
+
+      const uniqueTickers = Array.from(new Set(enabledPriceAlerts.map((a) => a.ticker.toUpperCase())));
+      setCheckingPrices(true);
+      try {
+        const fetchedQuotes: Record<string, StockQuote> = {};
+        await Promise.all(
+          uniqueTickers.map(async (sym) => {
+            try {
+              const q = await api.getQuote(sym);
+              if (q && Number.isFinite(q.price)) {
+                fetchedQuotes[sym] = q;
+              }
+            } catch {
+              // Skip transient quote failure cleanly without aborting remaining tickers
+            }
+          })
+        );
+
+        if (Object.keys(fetchedQuotes).length > 0) {
+          setLiveQuotesByTicker((prev) => ({ ...prev, ...fetchedQuotes }));
+        }
+        setLastPriceCheckAt(new Date().toISOString());
+
+        const nowMs = Date.now();
+        for (const alertRule of enabledPriceAlerts) {
+          const quote = fetchedQuotes[alertRule.ticker.toUpperCase()];
+          if (!quote) continue;
+
+          const evalRes = evaluatePriceAlertTrigger(alertRule, quote);
+          if (!evalRes.triggered) continue;
+
+          const cooldownKey = `${alertRule.id}:${alertRule.threshold ?? alertRule.percentChangeThreshold ?? ''}`;
+          const lastFiredMs = triggeredCooldownRef.current.get(cooldownKey) ?? 0;
+          if (!forceRetrigger && nowMs - lastFiredMs < ALERT_RETRIGGER_COOLDOWN_MS) {
+            continue;
+          }
+
+          triggeredCooldownRef.current.set(cooldownKey, nowMs);
+          await fireAudibleAndBrowserNotification({
+            alertId: alertRule.id,
+            ticker: alertRule.ticker,
+            title: `AlphaQuant Price Alert: ${alertRule.ticker}`,
+            message: evalRes.message,
+            severity: evalRes.severity,
+            overrideTone: alertRule.type === 'price_below' ? 'urgent' : soundPrefs.tone
+          });
+        }
+      } finally {
+        setCheckingPrices(false);
+      }
+    },
+    [fireAudibleAndBrowserNotification, soundPrefs.tone]
+  );
+
+  useEffect(() => {
+    if (loading) return;
+    evaluateLivePriceAlerts(alerts);
+    const interval = setInterval(() => {
+      evaluateLivePriceAlerts(alerts);
+    }, LIVE_PRICE_POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [loading, alerts, evaluateLivePriceAlerts]);
+
+  const handleEnableBrowserNotifications = async () => {
+    await unlockAlertAudioContext();
+    setAudioBlocked(false);
+    const perm = await requestBrowserNotificationPermission();
+    setNotificationPermission(perm);
+    if (perm === 'granted') {
+      setSoundPrefs((prev) => ({ ...prev, desktopNotificationsEnabled: true }));
+      dispatchBrowserNotification(
+        'AlphaQuant Alerts Armed',
+        'Audible & desktop browser notifications are enabled for triggered stock price alerts.',
+        'alphaquant-alerts-enabled'
+      );
+    }
+  };
+
+  const handleTestNotificationSound = async () => {
+    await unlockAlertAudioContext();
+    const res = await playAlertSound(soundPrefs.tone, soundPrefs.volume);
+    setAudioBlocked(res.blockedByAutoplay);
+    let desktopNotified = false;
+    if (soundPrefs.desktopNotificationsEnabled && notificationPermission === 'granted') {
+      desktopNotified = dispatchBrowserNotification(
+        'AlphaQuant Alert Audio Test',
+        `Test ${soundPrefs.tone} chime played at ${Math.round(soundPrefs.volume * 100)}% volume.`,
+        'alphaquant-sound-test'
+      );
+    }
+    showToast({
+      ticker: 'AUDIO',
+      message: res.played
+        ? `Played "${soundPrefs.tone}" notification chime at ${Math.round(soundPrefs.volume * 100)}% volume.`
+        : res.unsupported
+        ? 'Web Audio API is unavailable in this browser.'
+        : 'Browser paused audio playback; click again to allow sound.',
+      severity: 'Warning',
+      isPush: desktopNotified,
+      soundPlayed: res.played,
+      desktopNotified,
+      audioBlocked: res.blockedByAutoplay
+    });
+  };
+
+  const handleSimulateTrigger = async (alert: AlertRule) => {
+    await unlockAlertAudioContext();
     let message = '';
-    let isPush = true;
+    const isPush = alert.pushEnabled !== false;
+    let severity: 'Warning' | 'High Risk' | 'Critical Tail Risk' = alert.riskSeverity || 'Warning';
+    let overrideTone: AlertSoundTone | undefined;
 
     if (alert.type === 'rsi_cross') {
       const isOversold = alert.rsiCondition === 'oversold_30' || (alert.rsiThreshold || alert.threshold || 50) <= 30;
       if (isOversold) {
-        message = `📱 PUSH NOTIFICATION: [${alert.ticker}] RSI Oversold Breach! 14-Period RSI dropped to 27.2 (Threshold: ${alert.rsiThreshold || alert.threshold || 30}). High-probability mean-reversion long setup active.`;
+        message = `RSI Oversold Breach! [${alert.ticker}] 14-Period RSI dropped to 27.2 (Threshold: ${alert.rsiThreshold || alert.threshold || 30}).`;
       } else {
-        message = `📱 PUSH NOTIFICATION: [${alert.ticker}] RSI Overbought Breach! 14-Period RSI surged to 73.8 (Threshold: ${alert.rsiThreshold || alert.threshold || 70}). Extreme momentum exhaustion / take-profit zone.`;
+        message = `RSI Overbought Breach! [${alert.ticker}] 14-Period RSI surged to 73.8 (Threshold: ${alert.rsiThreshold || alert.threshold || 70}).`;
       }
     } else if (alert.type === 'var_exceeded') {
       const spikedVal = ((alert.varThresholdPct || alert.threshold || 3.5) * 1.18).toFixed(2);
-      message = `🚨 Value-at-Risk Breach: 1-Day VaR spiked to ${spikedVal}% (Threshold: ${alert.varThresholdPct || alert.threshold}%). Downside hedging or stop-loss reduction recommended.`;
+      message = `Value-at-Risk Breach: [${alert.ticker}] 1-Day VaR spiked to ${spikedVal}% (Threshold: ${alert.varThresholdPct || alert.threshold}%).`;
+      severity = 'High Risk';
     } else if (alert.type === 'volatility_spike') {
       const spikedVol = ((alert.volatilityThresholdPct || alert.threshold || 35) * 1.15).toFixed(1);
-      message = `⚡ Volatility Surge: 30-Day Realized Volatility surged to ${spikedVol}% (Threshold: ${alert.volatilityThresholdPct || alert.threshold}%). High intra-day price swings active.`;
+      message = `Volatility Surge: [${alert.ticker}] 30-Day Realized Volatility surged to ${spikedVol}% (Threshold: ${alert.volatilityThresholdPct || alert.threshold}%).`;
+      severity = 'High Risk';
+    } else if (alert.type === 'price_above' && alert.threshold !== undefined) {
+      message = `Price Breakout Triggered: [${alert.ticker}] crossed above target ${alert.threshold.toLocaleString()}.`;
+      severity = 'High Risk';
+    } else if (alert.type === 'price_below' && alert.threshold !== undefined) {
+      message = `Stop-Loss Triggered: [${alert.ticker}] fell below support limit ${alert.threshold.toLocaleString()}.`;
+      severity = 'Critical Tail Risk';
+      overrideTone = 'urgent';
+    } else if (alert.type === 'percentage_change') {
+      const pct = alert.percentChangeThreshold ?? alert.threshold ?? 3;
+      message = `Intraday Move Triggered: [${alert.ticker}] moved >= ${pct}%.`;
+      severity = 'High Risk';
     } else {
       message = `Trigger Activated: ${alert.label} (${alert.type.replace('_', ' ').toUpperCase()})`;
     }
 
-    setSimulatedAlertToast({
+    await fireAudibleAndBrowserNotification({
+      alertId: alert.id,
       ticker: alert.ticker,
+      title: `AlphaQuant Alert: ${alert.ticker}`,
       message,
-      severity: alert.riskSeverity || 'Warning',
-      isPush
+      severity,
+      isSimulation: true,
+      overrideTone
     });
-    setTimeout(() => setSimulatedAlertToast(null), 6000);
+
+    if (!isPush) {
+      setSimulatedAlertToast((prev) => (prev ? { ...prev, isPush: false } : prev));
+    }
   };
 
   const handleToggle = async (id: string, curr: boolean) => {
@@ -190,15 +450,18 @@ export const AlertsPage: React.FC = () => {
     if (!ticker || !label) return;
 
     try {
+      await unlockAlertAudioContext();
       const numericVal = threshold ? parseFloat(threshold) : undefined;
       const isRsi = alertType === 'rsi_cross';
       const isVar = alertType === 'var_exceeded';
       const isVol = alertType === 'volatility_spike';
+      const isPctMove = alertType === 'percentage_change';
 
       await api.createAlert({
         ticker: ticker.toUpperCase(),
         type: alertType,
         threshold: numericVal,
+        percentChangeThreshold: isPctMove ? numericVal : undefined,
         label,
         // RSI fields
         rsiThreshold: isRsi ? numericVal : undefined,
@@ -437,6 +700,147 @@ export const AlertsPage: React.FC = () => {
         </div>
       </div>
 
+      {/* 3B. Audible & Browser Notification Controls Bar */}
+      <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={async () => {
+              const nextEnabled = !soundPrefs.soundEnabled;
+              if (nextEnabled) {
+                await unlockAlertAudioContext();
+                setAudioBlocked(false);
+              }
+              setSoundPrefs((prev) => ({ ...prev, soundEnabled: nextEnabled }));
+            }}
+            className={`px-2.5 py-1.5 rounded-lg border font-mono font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              soundPrefs.soundEnabled
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            {soundPrefs.soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span>{soundPrefs.soundEnabled ? 'Audio Alerts On' : 'Audio Muted'}</span>
+          </button>
+
+          <label className="flex items-center gap-1.5 font-mono text-slate-600 dark:text-slate-300">
+            <span>Tone:</span>
+            <select
+              value={soundPrefs.tone}
+              onChange={(e) => setSoundPrefs((prev) => ({ ...prev, tone: e.target.value as AlertSoundTone }))}
+              disabled={!soundPrefs.soundEnabled}
+              className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-slate-900 dark:text-white text-xs font-mono disabled:opacity-50"
+            >
+              <option value="bell">Institutional Bell</option>
+              <option value="chime">Ascending Chime</option>
+              <option value="urgent">Urgent Desk Alert</option>
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 font-mono text-slate-600 dark:text-slate-300">
+            <span>Vol:</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round(soundPrefs.volume * 100)}
+              onChange={(e) =>
+                setSoundPrefs((prev) => ({ ...prev, volume: Number(e.target.value) / 100 }))
+              }
+              disabled={!soundPrefs.soundEnabled}
+              className="w-20 accent-cyan-500 cursor-pointer disabled:opacity-50"
+            />
+            <span className="w-8 tabular-nums text-[11px]">{Math.round(soundPrefs.volume * 100)}%</span>
+          </label>
+
+          <button
+            type="button"
+            onClick={handleTestNotificationSound}
+            className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 font-mono font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <BellRing className="w-3.5 h-3.5" />
+            <span>Test Chime</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 font-mono">
+          {notificationPermission === 'granted' ? (
+            <button
+              type="button"
+              onClick={() =>
+                setSoundPrefs((prev) => ({
+                  ...prev,
+                  desktopNotificationsEnabled: !prev.desktopNotificationsEnabled
+                }))
+              }
+              className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                soundPrefs.desktopNotificationsEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5" />
+              <span>
+                {soundPrefs.desktopNotificationsEnabled ? 'Browser Popups On' : 'Browser Popups Off'}
+              </span>
+            </button>
+          ) : notificationPermission === 'default' ? (
+            <button
+              type="button"
+              onClick={handleEnableBrowserNotifications}
+              className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              <span>Enable Browser Popups</span>
+            </button>
+          ) : (
+            <span className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500">
+              {notificationPermission === 'denied' ? 'Browser Popups Blocked' : 'Browser Popups Unsupported'}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={async () => {
+              await unlockAlertAudioContext();
+              setAudioBlocked(false);
+              await evaluateLivePriceAlerts(alerts, true);
+            }}
+            disabled={checkingPrices}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checkingPrices ? 'animate-spin text-cyan-500' : ''}`} />
+            <span>{checkingPrices ? 'Checking...' : 'Check Live Prices'}</span>
+          </button>
+
+          {lastPriceCheckAt && (
+            <span className="text-[10px] text-slate-400 tabular-nums">
+              Checked {new Date(lastPriceCheckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {audioBlocked && (
+        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
+          <span>Browser autoplay blocked audio until you interact with the page.</span>
+          <button
+            type="button"
+            onClick={async () => {
+              const unlocked = await unlockAlertAudioContext();
+              if (unlocked) {
+                setAudioBlocked(false);
+                await playAlertSound(soundPrefs.tone, soundPrefs.volume);
+              }
+            }}
+            className="px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs cursor-pointer shrink-0"
+          >
+            Click to Enable Sound
+          </button>
+        </div>
+      )}
+
       {/* 4. Filter Selector Tabs */}
       <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-2 text-xs font-semibold overflow-x-auto">
         <button
@@ -523,19 +927,46 @@ export const AlertsPage: React.FC = () => {
         </button>
       </div>
 
-      {/* 5. Active Simulation Toast Banner */}
+      {/* 5. Active Trigger Toast Banner */}
       {simulatedAlertToast && (
-        <div className="p-3.5 rounded-xl bg-gradient-to-r from-cyan-500/20 via-emerald-500/20 to-amber-500/20 border border-cyan-500/40 text-xs flex items-center justify-between gap-3 text-slate-900 dark:text-white animate-fadeIn shadow-lg">
+        <div className="p-3.5 rounded-xl bg-gradient-to-r from-cyan-500/20 via-emerald-500/20 to-amber-500/20 border border-cyan-500/40 text-xs flex flex-wrap items-center justify-between gap-3 text-slate-900 dark:text-white animate-fadeIn shadow-lg">
           <div className="flex items-center gap-2.5">
             <div className="w-2.5 h-2.5 rounded-full bg-cyan-500 animate-ping shrink-0" />
             <span className="font-mono font-bold text-cyan-700 dark:text-cyan-300">[{simulatedAlertToast.ticker}]</span>
             <span className="font-medium">{simulatedAlertToast.message}</span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {simulatedAlertToast.isPush && (
+            {simulatedAlertToast.soundPlayed && (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 font-bold flex items-center gap-1">
+                <Volume2 className="w-3 h-3" />
+                Sound Played
+              </span>
+            )}
+            {simulatedAlertToast.audioBlocked && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const unlocked = await unlockAlertAudioContext();
+                  if (unlocked) {
+                    setAudioBlocked(false);
+                    await playAlertSound(soundPrefs.tone, soundPrefs.volume);
+                  }
+                }}
+                className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-bold cursor-pointer"
+              >
+                Enable Sound
+              </button>
+            )}
+            {simulatedAlertToast.desktopNotified && (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold flex items-center gap-1">
+                <Bell className="w-3 h-3 text-emerald-500" />
+                Browser Notified
+              </span>
+            )}
+            {simulatedAlertToast.isPush && !simulatedAlertToast.desktopNotified && (
               <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold flex items-center gap-1">
                 <Smartphone className="w-3 h-3 text-emerald-500" />
-                Push Dispatched
+                Alert Triggered
               </span>
             )}
             <button
@@ -544,6 +975,51 @@ export const AlertsPage: React.FC = () => {
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* 5B. Recent Triggered Alerts Log */}
+      {triggeredHistory.length > 0 && (
+        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-mono font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+              <BellRing className="w-3.5 h-3.5 text-amber-500" />
+              <span>Triggered Alerts Feed ({triggeredHistory.length})</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setTriggeredHistory([])}
+              className="text-[11px] font-mono text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-40 overflow-y-auto">
+            {triggeredHistory.map((ev) => (
+              <div key={ev.id} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-mono font-bold text-cyan-600 dark:text-cyan-400 shrink-0">{ev.ticker}</span>
+                  <span className="text-slate-700 dark:text-slate-300 truncate">{ev.message}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 font-mono text-[10px] text-slate-400">
+                  {ev.isSimulation && <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800">Test</span>}
+                  {ev.soundPlayed && (
+                    <span title="Audible alert played">
+                      <Volume2 className="w-3 h-3 text-emerald-500" />
+                    </span>
+                  )}
+                  {ev.desktopNotified && (
+                    <span title="Browser notification sent">
+                      <Bell className="w-3 h-3 text-cyan-500" />
+                    </span>
+                  )}
+                  <span className="tabular-nums">
+                    {new Date(ev.triggeredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                  </span>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -735,14 +1211,41 @@ export const AlertsPage: React.FC = () => {
                   )}
 
                   {/* Traditional Threshold for Price Alerts */}
-                  {!isRisk && !isRsi && a.threshold && (
-                    <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] font-mono">
-                      <span className="text-slate-500 dark:text-slate-400">Trigger Threshold:</span>
-                      <span className="font-bold text-slate-900 dark:text-white tabular-nums">
-                        ₹/$ {a.threshold.toLocaleString()}
-                      </span>
-                    </div>
-                  )}
+                  {!isRisk && !isRsi && (a.threshold !== undefined || a.percentChangeThreshold !== undefined) && (() => {
+                    const liveQuote = liveQuotesByTicker[a.ticker.toUpperCase()];
+                    const priceCheck = liveQuote && isPriceAlertRule(a)
+                      ? evaluatePriceAlertTrigger(a, liveQuote)
+                      : null;
+                    const displayVal = a.type === 'percentage_change'
+                      ? `${a.percentChangeThreshold ?? a.threshold}%`
+                      : `${liveQuote?.currency || '₹/$'} ${(a.threshold ?? 0).toLocaleString()}`;
+
+                    return (
+                      <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 space-y-1 text-[11px] font-mono">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500 dark:text-slate-400">Trigger Threshold:</span>
+                          <span className="font-bold text-slate-900 dark:text-white tabular-nums">{displayVal}</span>
+                        </div>
+                        {liveQuote && isPriceAlertRule(a) && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">Live Price:</span>
+                            <span className={`font-bold tabular-nums flex items-center gap-1.5 ${
+                              priceCheck?.triggered ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-200'
+                            }`}>
+                              <span>
+                                {liveQuote.currency} {liveQuote.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                              {priceCheck?.triggered && (
+                                <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9px] uppercase font-bold">
+                                  Triggered
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Card Footer: Push Notification Badge & Channels */}
@@ -1125,11 +1628,13 @@ export const AlertsPage: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-slate-600 dark:text-slate-400 font-mono mb-1">Target Price Value (₹ / $):</label>
+                    <label className="block text-slate-600 dark:text-slate-400 font-mono mb-1">
+                      {alertType === 'percentage_change' ? 'Percentage Move Threshold (%):' : 'Target Price Value (₹ / $):'}
+                    </label>
                     <input
                       type="number"
                       step="0.01"
-                      placeholder="e.g. 3050.00"
+                      placeholder={alertType === 'percentage_change' ? 'e.g. 3.5' : 'e.g. 3050.00'}
                       value={threshold}
                       onChange={(e) => setThreshold(e.target.value)}
                       className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"

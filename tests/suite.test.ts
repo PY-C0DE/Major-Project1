@@ -28,7 +28,13 @@ import {
 import { optimizePortfolioHoldings } from '../src/server/math/portfolioOptimizer';
 import { DEFAULT_CONFORMAL_CONFIDENCE } from '../src/shared/modelConfig';
 import { buildAuditCsv } from '../src/shared/auditExport';
-import { DailyHitRecord, HistoricalBar, PortfolioHolding, isConformalPredictionAvailable } from '../src/types';
+import {
+  DEFAULT_ALERT_SOUND_PREFS,
+  evaluatePriceAlertTrigger,
+  isPriceAlertRule,
+  readAlertSoundPreferences
+} from '../src/utils/alertNotifications';
+import { AlertRule, DailyHitRecord, HistoricalBar, PortfolioHolding, isConformalPredictionAvailable } from '../src/types';
 
 const TEST_JWT_SECRET = 'test-jwt-secret-key-at-least-32-characters-long';
 
@@ -867,5 +873,72 @@ describe('Statistical Power, 2-Year Evaluation Window, Wilson CI, Binomial Test 
     assert.match(csv, /lowActivityAssetsExcluded=1/);
     assert.match(csv, /,true,/);
     clearEvaluationCaches();
+  });
+});
+
+describe('Audible Stock Price Alert Evaluation & Sound Preferences', () => {
+  it('evaluates price_above, price_below, percentage_change, and disabled stock alerts accurately', () => {
+    const baseAlert = (overrides: Partial<AlertRule>): AlertRule => ({
+      id: 'a-1',
+      ticker: 'RELIANCE.NS',
+      type: 'price_above',
+      label: 'Test alert',
+      enabled: true,
+      createdAt: '2026-11-29T00:00:00.000Z',
+      ...overrides
+    });
+
+    const quote = {
+      ticker: 'RELIANCE.NS',
+      price: 2985.5,
+      changePercent: -3.6,
+      currency: 'INR'
+    };
+
+    // price_above: triggers at or above threshold, silent below
+    const aboveHit = evaluatePriceAlertTrigger(baseAlert({ type: 'price_above', threshold: 2980 }), quote);
+    assert.equal(aboveHit.triggered, true);
+    assert.match(aboveHit.message, /RELIANCE\.NS/);
+    assert.equal(
+      evaluatePriceAlertTrigger(baseAlert({ type: 'price_above', threshold: 3000 }), quote).triggered,
+      false
+    );
+
+    // price_below: triggers at or below threshold with Critical Tail Risk severity
+    const belowHit = evaluatePriceAlertTrigger(baseAlert({ type: 'price_below', threshold: 2990 }), quote);
+    assert.equal(belowHit.triggered, true);
+    assert.equal(belowHit.severity, 'Critical Tail Risk');
+    assert.equal(
+      evaluatePriceAlertTrigger(baseAlert({ type: 'price_below', threshold: 2950 }), quote).triggered,
+      false
+    );
+
+    // percentage_change: evaluates absolute intraday move against percentChangeThreshold
+    const pctHit = evaluatePriceAlertTrigger(
+      baseAlert({ type: 'percentage_change', percentChangeThreshold: 3.5 }),
+      quote
+    );
+    assert.equal(pctHit.triggered, true);
+    assert.equal(
+      evaluatePriceAlertTrigger(
+        baseAlert({ type: 'percentage_change', percentChangeThreshold: 4.0 }),
+        quote
+      ).triggered,
+      false
+    );
+
+    // Disabled rules never fire even if price matches
+    assert.equal(
+      evaluatePriceAlertTrigger(baseAlert({ enabled: false, type: 'price_above', threshold: 100 }), quote).triggered,
+      false
+    );
+
+    assert.equal(isPriceAlertRule(baseAlert({ type: 'price_above' })), true);
+    assert.equal(isPriceAlertRule(baseAlert({ type: 'price_below' })), true);
+    assert.equal(isPriceAlertRule(baseAlert({ type: 'percentage_change' })), true);
+    assert.equal(isPriceAlertRule(baseAlert({ type: 'rsi_cross' })), false);
+
+    // Non-browser environment falls back cleanly to default sound prefs
+    assert.deepEqual(readAlertSoundPreferences(), DEFAULT_ALERT_SOUND_PREFS);
   });
 });
