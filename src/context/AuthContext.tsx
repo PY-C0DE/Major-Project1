@@ -32,7 +32,11 @@ function mergeCachedUserProfile(baseUser: UserProfile): UserProfile {
     try {
       const parsed = JSON.parse(savedProfile);
       if (parsed && parsed.id === baseUser.id) {
-        return { ...baseUser, ...parsed };
+        return {
+          ...baseUser,
+          ...parsed,
+          preferredTicker: baseUser.preferredTicker || parsed.preferredTicker
+        };
       }
     } catch (e) {
       console.error(e);
@@ -71,6 +75,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           organization: 'Morgan Capital Alpha Desk',
           currencyPreference: 'INR',
           defaultExchange: 'NSE',
+          preferredTicker: 'RELIANCE.NS',
           confidenceLevel: 90,
           twoFactorEnabled: true,
           timezone: 'Asia/Kolkata (IST)',
@@ -213,6 +218,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           organization: 'Morgan Capital Alpha Desk',
           currencyPreference: 'INR',
           defaultExchange: 'NSE',
+          preferredTicker: 'RELIANCE.NS',
           confidenceLevel: 90,
           twoFactorEnabled: true,
           timezone: 'Asia/Kolkata (IST)',

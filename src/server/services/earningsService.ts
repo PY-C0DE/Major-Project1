@@ -722,7 +722,12 @@ export async function getEarningsCalendarData(
       let sector = 'Equities';
 
       try {
-        const q = await getStockQuote(ticker);
+        const q = await Promise.race([
+          getStockQuote(ticker),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Earnings quote timeout')), 3500)
+          )
+        ]);
         currentPrice = q.price;
         currency = q.currency === 'USD' ? 'USD' : 'INR';
         companyName = q.name;

@@ -250,6 +250,32 @@ async function main() {
 
   let universeDone = 0;
   const activeProvider = getMarketDataProvider();
+  if (useUniverse && activeProvider.name === 'yahoo-finance-v8') {
+    const prewarmConcurrency = 12;
+    let warmed = 0;
+    for (let i = 0; i < targetCatalog.length; i += prewarmConcurrency) {
+      const batch = targetCatalog.slice(i, i + prewarmConcurrency);
+      await Promise.all(
+        batch.map(async (item) => {
+          const master = itemBySymbol?.get(item.ticker.toUpperCase());
+          try {
+            await activeProvider.getHistory(
+              item.ticker,
+              EVALUATION_HISTORY_DAYS,
+              master ? toTickerMeta(master) : undefined
+            );
+          } catch {
+            // Recorded cleanly when runAggregateModelEvaluation evaluates this ticker
+          } finally {
+            warmed++;
+          }
+        })
+      );
+      if (warmed % 120 === 0 || warmed === targetCatalog.length) {
+        console.log(`[Audit CLI] --universe history prefetch: ${warmed}/${targetCatalog.length}`);
+      }
+    }
+  }
   const fetcher = useUniverse
     ? async (ticker: string, days?: number) => {
         try {
@@ -262,7 +288,7 @@ async function main() {
         } finally {
           universeDone++;
           if (universeDone % 50 === 0 || universeDone === targetCatalog.length) {
-            console.log(`[Audit CLI] --universe fetch progress: ${universeDone}/${targetCatalog.length} active tickers`);
+            console.log(`[Audit CLI] --universe evaluate progress: ${universeDone}/${targetCatalog.length} active tickers`);
           }
         }
       }
@@ -344,6 +370,9 @@ async function main() {
   }
   console.log(`Currency Scope    : ${audit.currency ?? 'n/a'}`);
   console.log(`Assets Evaluated  : ${audit.evaluatedAssetsCount} / ${targetCatalog.length} (skipped: ${audit.skippedTickers?.length ?? 0})`);
+  console.log(
+    `Flat Days Filter  : totalFlatDaysExcluded=${audit.totalFlatDaysExcluded ?? 0} | lowActivityExcluded=${audit.lowActivityExcludedAssetsCount ?? 0} asset(s) / ${audit.lowActivityExcludedPredictionsCount ?? 0} prediction(s)`
+  );
   if (audit.shortTestWindowCount !== undefined) {
     console.log(
       `Short Windows     : ${audit.shortTestWindowCount} evaluated asset(s) with < ${audit.minTestPredictionsThreshold ?? 120} test predictions`
@@ -367,8 +396,12 @@ async function main() {
   if (audit.regionBreakdowns && Object.keys(audit.regionBreakdowns).length > 0) {
     console.log('\nRegion Breakdowns:');
     for (const [region, b] of Object.entries(audit.regionBreakdowns)) {
+      const dirPart =
+        b.directionalAccuracy != null && b.alwaysUpAccuracy != null
+          ? `DirAcc=${b.directionalAccuracy}% vs AlwaysUp=${b.alwaysUpAccuracy}% (Boot Edge=${b.directionalStats?.directionalEdgeVsAlwaysUpPct ?? 'n/a'}pp)`
+          : 'DirAcc=n/a (lowActivity/flat excluded)';
       console.log(
-        `  - ${region}: ${b.assetsCount} asset(s), n=${b.totalTestPredictions} | PriceAcc ${b.priceAccuracy.toFixed(2)}% (Naive ${b.naivePriceAccuracy.toFixed(2)}%) | MAESkill=${b.maeSkillVsNaive != null ? (b.maeSkillVsNaive * 100).toFixed(2) + '%' : 'n/a'} | DirAcc=${b.directionalAccuracy}% vs AlwaysUp=${b.alwaysUpAccuracy}% (Boot Edge=${b.directionalStats.directionalEdgeVsAlwaysUpPct}pp) | Coverage=${b.conformalCoverage}%`
+        `  - ${region}: ${b.assetsCount} asset(s), n=${b.totalTestPredictions} | PriceAcc ${b.priceAccuracy.toFixed(2)}% (Naive ${b.naivePriceAccuracy.toFixed(2)}%) | MAESkill=${b.maeSkillVsNaive != null ? (b.maeSkillVsNaive * 100).toFixed(2) + '%' : 'n/a'} | ${dirPart} | Coverage=${b.conformalCoverage}%`
       );
     }
   }
@@ -376,8 +409,10 @@ async function main() {
     console.log(`\nCountry Breakdowns (n >= ${audit.minBreakdownAssets ?? 5}):`);
     for (const [country, b] of Object.entries(audit.countryBreakdowns)) {
       const maeStr = b.mae != null ? b.mae.toFixed(2) : 'n/a (mixed currency)';
+      const dirPart = b.directionalAccuracy != null ? `${b.directionalAccuracy}%` : 'n/a';
+      const bootPart = b.directionalStats?.directionalEdgeVsAlwaysUpPct != null ? `${b.directionalStats.directionalEdgeVsAlwaysUpPct}pp` : 'n/a';
       console.log(
-        `  - ${country}: ${b.assetsCount} asset(s) [${b.currency}] | PriceAcc ${b.priceAccuracy.toFixed(2)}% (Naive ${b.naivePriceAccuracy.toFixed(2)}%) | MAE=${maeStr} | Coverage=${b.conformalCoverage}% | DirAcc=${b.directionalAccuracy}% | Bootstrap Edge=${b.directionalStats.directionalEdgeVsAlwaysUpPct}pp`
+        `  - ${country}: ${b.assetsCount} asset(s) [${b.currency}] | PriceAcc ${b.priceAccuracy.toFixed(2)}% (Naive ${b.naivePriceAccuracy.toFixed(2)}%) | MAE=${maeStr} | Coverage=${b.conformalCoverage}% | DirAcc=${dirPart} | Bootstrap Edge=${bootPart}`
       );
     }
   }
@@ -390,8 +425,9 @@ async function main() {
     console.log(`\nExchange Breakdowns (n >= ${audit.minBreakdownAssets ?? 5}):`);
     for (const [ex, b] of Object.entries(audit.exchangeBreakdowns)) {
       const maeStr = b.mae != null ? b.mae.toFixed(2) : 'n/a (mixed currency)';
+      const dirPart = b.directionalAccuracy != null ? `${b.directionalAccuracy}%` : 'n/a';
       console.log(
-        `  - ${ex}: ${b.assetsCount} asset(s) [${b.currency}] | PriceAcc ${b.priceAccuracy.toFixed(2)}% (Naive ${b.naivePriceAccuracy.toFixed(2)}%) | MAE=${maeStr} | Coverage=${b.conformalCoverage}% | DirAcc=${b.directionalAccuracy}% | BeatNaive=${b.beatNaiveLabel}`
+        `  - ${ex}: ${b.assetsCount} asset(s) [${b.currency}] | PriceAcc ${b.priceAccuracy.toFixed(2)}% (Naive ${b.naivePriceAccuracy.toFixed(2)}%) | MAE=${maeStr} | Coverage=${b.conformalCoverage}% | DirAcc=${dirPart} | BeatNaive=${b.beatNaiveLabel}`
       );
     }
   }
@@ -429,7 +465,11 @@ async function main() {
       const maePart = sa.pairedDiff.maeDiff != null && sa.pairedDiff.maeDiffCI95
         ? `ΔMAE=${sa.pairedDiff.maeDiff} 95%CI [${sa.pairedDiff.maeDiffCI95[0]}, ${sa.pairedDiff.maeDiffCI95[1]}]`
         : 'ΔMAE=n/a(mixed currency)';
-      console.log(`Sentiment Ablation: n=${sa.matchedSamples} across ${sa.matchedDates} dates (${sa.matchedAssetsCount} assets) | ΔPriceAcc=${sa.pairedDiff.priceAccuracyDiffPct >= 0 ? '+' : ''}${sa.pairedDiff.priceAccuracyDiffPct.toFixed(2)}% | ${maePart} | ΔDirAcc=${sa.pairedDiff.directionalAccuracyDiffPp >= 0 ? '+' : ''}${sa.pairedDiff.directionalAccuracyDiffPp}pp 95%CI [${sa.pairedDiff.directionalAccuracyDiffCI95[0]}, ${sa.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`);
+      const dirPart =
+        sa.pairedDiff.directionalAccuracyDiffPp != null && sa.pairedDiff.directionalAccuracyDiffCI95
+          ? `ΔDirAcc=${sa.pairedDiff.directionalAccuracyDiffPp >= 0 ? '+' : ''}${sa.pairedDiff.directionalAccuracyDiffPp}pp 95%CI [${sa.pairedDiff.directionalAccuracyDiffCI95[0]}, ${sa.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`
+          : 'ΔDirAcc=n/a';
+      console.log(`Sentiment Ablation: n=${sa.matchedSamples} across ${sa.matchedDates} dates (${sa.matchedAssetsCount} assets) | ΔPriceAcc=${sa.pairedDiff.priceAccuracyDiffPct >= 0 ? '+' : ''}${sa.pairedDiff.priceAccuracyDiffPct.toFixed(2)}% | ${maePart} | ${dirPart}`);
     } else {
       console.log(`Sentiment Ablation: unavailable (${sa.reason})`);
     }

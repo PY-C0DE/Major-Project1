@@ -32,6 +32,9 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     'conformalCoveragePct',
     'directionalAccuracyPct',
     'alwaysUpAccuracyPct',
+    'flatDaysExcluded',
+    'directionalEligibleDays',
+    'lowActivity',
     'mae',
     'naiveMae',
     'rmse',
@@ -60,8 +63,11 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     row.maeSkillVsNaive != null ? row.maeSkillVsNaive.toFixed(4) : '',
     row.rmseSkillVsNaive != null ? row.rmseSkillVsNaive.toFixed(4) : '',
     row.conformalCoverage,
-    row.directionalAccuracy,
-    row.alwaysUpAccuracy,
+    row.directionalAccuracy ?? '',
+    row.alwaysUpAccuracy ?? '',
+    row.flatDaysExcluded ?? 0,
+    row.directionalEligibleDays ?? row.samples,
+    row.lowActivity ? 'true' : 'false',
     row.mae != null ? row.mae.toFixed(2) : '',
     row.naiveMae != null ? row.naiveMae.toFixed(2) : '',
     row.rmse != null ? row.rmse.toFixed(2) : '',
@@ -102,6 +108,11 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
           `# shortTestWindow: threshold=${audit.minTestPredictionsThreshold ?? 120}, shortWindowAssetsCount=${audit.shortTestWindowCount}`
         ]
       : []),
+    ...(audit.totalFlatDaysExcluded !== undefined || audit.lowActivityExcludedAssetsCount !== undefined
+      ? [
+          `# flatDayFiltering: rule="exclude actualDiff===0 from directional metrics; exclude lowActivity (>10% flat) from pooled/breakdown directional results while keeping rows in CSV", totalFlatDaysExcluded=${audit.totalFlatDaysExcluded ?? 0}, lowActivityAssetsExcluded=${audit.lowActivityExcludedAssetsCount ?? 0}, lowActivityPredictionsExcluded=${audit.lowActivityExcludedPredictionsCount ?? 0}`
+        ]
+      : []),
     ...(cv
       ? [
           `# calendarValidation: checkedExchanges=${cv.checkedExchangesCount}, checkedAssets=${cv.checkedAssetsCount}, checkedTestDates=${cv.checkedTestDatesCount}, mismatchCount=${cv.mismatchCount}`
@@ -125,7 +136,7 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
       : []),
     ...(ds
       ? [
-          `# Pooled (assumes independence): dirAcc=${ds.pooledDirectionalAccuracyPct}%, alwaysUp=${ds.pooledAlwaysUpAccuracyPct}%, wilson95CI=[${ds.wilson95CI[0]}%, ${ds.wilson95CI[1]}%]${ds.binomialPValueVsAlwaysUp != null ? `, oneSidedBinomialP=${ds.binomialPValueVsAlwaysUp}` : ''}, n=${ds.totalTestPredictions}`,
+          `# Pooled (assumes independence, flat & lowActivity excluded): dirAcc=${ds.pooledDirectionalAccuracyPct}%, alwaysUp=${ds.pooledAlwaysUpAccuracyPct}%, wilson95CI=[${ds.wilson95CI[0]}%, ${ds.wilson95CI[1]}%]${ds.binomialPValueVsAlwaysUp != null ? `, oneSidedBinomialP=${ds.binomialPValueVsAlwaysUp}` : ''}, n=${ds.totalTestPredictions}`,
           `# Date-Clustered Bootstrap (${ds.bootstrapResamples ?? 2000} resamples, seed=${ds.bootstrapSeed ?? 20261114}): edgeVsAlwaysUp=${ds.directionalEdgeVsAlwaysUpPct ?? 'n/a'}pp, ci95=[${ds.directionalEdgeVsAlwaysUp95CI?.[0] ?? 'n/a'}, ${ds.directionalEdgeVsAlwaysUp95CI?.[1] ?? 'n/a'}]pp, probEdgePositive=${ds.bootstrapProbEdgePositive ?? 'n/a'}`,
           `# Per-Asset Sign Test (vs Always-Up, p0=0.5): wins=${ds.signTestWins ?? 0}, losses=${ds.signTestLosses ?? 0}, ties=${ds.signTestTies ?? 0}, twoSidedPValue=${ds.signTestPValue ?? 'n/a'}`,
           `# Citation Guidance: The date-bootstrap interval is the one to cite.`
@@ -136,8 +147,10 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
   const breakdownLines: string[] = [];
   if (audit.regionBreakdowns) {
     for (const [region, b] of Object.entries(audit.regionBreakdowns)) {
+      const dirLabel = b.directionalAccuracy != null ? `${b.directionalAccuracy}%` : 'n/a';
+      const upLabel = b.alwaysUpAccuracy != null ? `${b.alwaysUpAccuracy}%` : 'n/a';
       breakdownLines.push(
-        `# Region Breakdown [${region}]: assets=${b.assetsCount}, predictions=${b.totalTestPredictions ?? b.directionalStats.totalTestPredictions}, priceAcc=${b.priceAccuracy.toFixed(2)}% vs naive=${b.naivePriceAccuracy.toFixed(2)}%, maeSkill=${b.maeSkillVsNaive ?? 'n/a'}, dirAcc=${b.directionalAccuracy}% vs alwaysUp=${b.alwaysUpAccuracy}%, coverage=${b.conformalCoverage}%`
+        `# Region Breakdown [${region}]: assets=${b.assetsCount}, predictions=${b.totalTestPredictions ?? b.directionalStats?.totalTestPredictions ?? 0}, priceAcc=${b.priceAccuracy.toFixed(2)}% vs naive=${b.naivePriceAccuracy.toFixed(2)}%, maeSkill=${b.maeSkillVsNaive ?? 'n/a'}, dirAcc=${dirLabel} vs alwaysUp=${upLabel}, coverage=${b.conformalCoverage}%`
       );
     }
   }
@@ -145,8 +158,9 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     for (const [country, b] of Object.entries(audit.countryBreakdowns)) {
       const maeStr = b.mae != null ? b.mae.toFixed(4) : 'n/a(mixed)';
       const nMaeStr = b.naiveMae != null ? b.naiveMae.toFixed(4) : 'n/a(mixed)';
+      const dirLabel = b.directionalAccuracy != null ? `${b.directionalAccuracy}%` : 'n/a';
       breakdownLines.push(
-        `# Country Breakdown [${country}]: assets=${b.assetsCount}, currency=${b.currency}, priceAcc=${b.priceAccuracy.toFixed(2)}% vs naive=${b.naivePriceAccuracy.toFixed(2)}%, MAE=${maeStr} vs naiveMAE=${nMaeStr}, maeSkill=${b.maeSkillVsNaive ?? 'n/a'}, coverage=${b.conformalCoverage}%, dirAcc=${b.directionalAccuracy}%`
+        `# Country Breakdown [${country}]: assets=${b.assetsCount}, currency=${b.currency}, priceAcc=${b.priceAccuracy.toFixed(2)}% vs naive=${b.naivePriceAccuracy.toFixed(2)}%, MAE=${maeStr} vs naiveMAE=${nMaeStr}, maeSkill=${b.maeSkillVsNaive ?? 'n/a'}, coverage=${b.conformalCoverage}%, dirAcc=${dirLabel}`
       );
     }
   }
@@ -159,8 +173,9 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     for (const [exchange, b] of Object.entries(audit.exchangeBreakdowns)) {
       const maeStr = b.mae != null ? b.mae.toFixed(4) : 'n/a(mixed)';
       const nMaeStr = b.naiveMae != null ? b.naiveMae.toFixed(4) : 'n/a(mixed)';
+      const dirLabel = b.directionalAccuracy != null ? `${b.directionalAccuracy}%` : 'n/a';
       breakdownLines.push(
-        `# Exchange Breakdown [${exchange}]: assets=${b.assetsCount}, currency=${b.currency}, priceAcc=${b.priceAccuracy.toFixed(2)}% vs naive=${b.naivePriceAccuracy.toFixed(2)}%, MAE=${maeStr} vs naiveMAE=${nMaeStr}, maeSkill=${b.maeSkillVsNaive ?? 'n/a'}, coverage=${b.conformalCoverage}%, dirAcc=${b.directionalAccuracy}%`
+        `# Exchange Breakdown [${exchange}]: assets=${b.assetsCount}, currency=${b.currency}, priceAcc=${b.priceAccuracy.toFixed(2)}% vs naive=${b.naivePriceAccuracy.toFixed(2)}%, MAE=${maeStr} vs naiveMAE=${nMaeStr}, maeSkill=${b.maeSkillVsNaive ?? 'n/a'}, coverage=${b.conformalCoverage}%, dirAcc=${dirLabel}`
       );
     }
   }
@@ -187,9 +202,9 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     ? sa.available && sa.priceOnly && sa.pricePlusSentiment && sa.pairedDiff
       ? [
           `# Sentiment Ablation (Paired Subset): samples=${sa.matchedSamples}, dates=${sa.matchedDates}, assets=${sa.matchedAssetsCount}, currency=${sa.currency ?? 'n/a'}, significant=${sa.pairedDiff.statisticallySignificantImprovement}`,
-          `# Sentiment Ablation Price-Only (24f): priceAcc=${sa.priceOnly.priceAccuracy.toFixed(2)}%, mae=${sa.priceOnly.mae != null ? sa.priceOnly.mae.toFixed(4) : 'n/a(mixed)'}, maeSkill=${sa.priceOnly.maeSkillVsNaive ?? 'n/a'}, dirAcc=${sa.priceOnly.directionalAccuracy}%, coverage=${sa.priceOnly.conformalCoverage}%`,
-          `# Sentiment Ablation Price+Sentiment (28f): priceAcc=${sa.pricePlusSentiment.priceAccuracy.toFixed(2)}%, mae=${sa.pricePlusSentiment.mae != null ? sa.pricePlusSentiment.mae.toFixed(4) : 'n/a(mixed)'}, maeSkill=${sa.pricePlusSentiment.maeSkillVsNaive ?? 'n/a'}, dirAcc=${sa.pricePlusSentiment.directionalAccuracy}%, coverage=${sa.pricePlusSentiment.conformalCoverage}%`,
-          `# Sentiment Ablation Paired Diff (b-a): deltaPriceAcc=${sa.pairedDiff.priceAccuracyDiffPct}%, deltaMae=${sa.pairedDiff.maeDiff != null ? sa.pairedDiff.maeDiff : 'n/a(mixed)'} ci95=${sa.pairedDiff.maeDiffCI95 ? `[${sa.pairedDiff.maeDiffCI95[0]}, ${sa.pairedDiff.maeDiffCI95[1]}]` : 'n/a'}, deltaDirAcc=${sa.pairedDiff.directionalAccuracyDiffPp}pp ci95=[${sa.pairedDiff.directionalAccuracyDiffCI95[0]}, ${sa.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`
+          `# Sentiment Ablation Price-Only (24f): priceAcc=${sa.priceOnly.priceAccuracy.toFixed(2)}%, mae=${sa.priceOnly.mae != null ? sa.priceOnly.mae.toFixed(4) : 'n/a(mixed)'}, maeSkill=${sa.priceOnly.maeSkillVsNaive ?? 'n/a'}, dirAcc=${sa.priceOnly.directionalAccuracy != null ? `${sa.priceOnly.directionalAccuracy}%` : 'n/a'}, coverage=${sa.priceOnly.conformalCoverage}%`,
+          `# Sentiment Ablation Price+Sentiment (28f): priceAcc=${sa.pricePlusSentiment.priceAccuracy.toFixed(2)}%, mae=${sa.pricePlusSentiment.mae != null ? sa.pricePlusSentiment.mae.toFixed(4) : 'n/a(mixed)'}, maeSkill=${sa.pricePlusSentiment.maeSkillVsNaive ?? 'n/a'}, dirAcc=${sa.pricePlusSentiment.directionalAccuracy != null ? `${sa.pricePlusSentiment.directionalAccuracy}%` : 'n/a'}, coverage=${sa.pricePlusSentiment.conformalCoverage}%`,
+          `# Sentiment Ablation Paired Diff (b-a): deltaPriceAcc=${sa.pairedDiff.priceAccuracyDiffPct}%, deltaMae=${sa.pairedDiff.maeDiff != null ? sa.pairedDiff.maeDiff : 'n/a(mixed)'} ci95=${sa.pairedDiff.maeDiffCI95 ? `[${sa.pairedDiff.maeDiffCI95[0]}, ${sa.pairedDiff.maeDiffCI95[1]}]` : 'n/a'}, deltaDirAcc=${sa.pairedDiff.directionalAccuracyDiffPp != null ? `${sa.pairedDiff.directionalAccuracyDiffPp}pp` : 'n/a'} ci95=${sa.pairedDiff.directionalAccuracyDiffCI95 ? `[${sa.pairedDiff.directionalAccuracyDiffCI95[0]}, ${sa.pairedDiff.directionalAccuracyDiffCI95[1]}]pp` : 'n/a'}`
         ]
       : [
           `# Sentiment Ablation: available=false, matchedSamples=${sa.matchedSamples}, matchedDates=${sa.matchedDates}, matchedAssets=${sa.matchedAssetsCount}, reason="${sa.reason ?? 'insufficient overlap'}"`

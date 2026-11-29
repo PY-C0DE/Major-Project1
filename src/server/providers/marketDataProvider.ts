@@ -87,6 +87,7 @@ export interface MarketQuoteFetchResult {
   provider: string;
   fetchedAt: string;
   fallbackFrom?: string;
+  fallbackReasonCode?: FallbackReasonCode;
   warning?: string;
 }
 
@@ -265,7 +266,7 @@ export function parseRetryAfterMs(headerVal: string | null | undefined, nowMs = 
  */
 async function executeWithResilience(
   client: {
-    acquire: () => Promise<void>;
+    acquire: (maxQueueWaitMs?: number) => Promise<void>;
     release: () => void;
     recordAttempt: () => void;
     recordRateLimit: () => void;
@@ -285,6 +286,7 @@ async function executeWithResilience(
   init?: {
     headers?: Record<string, string>;
     timeoutMs?: number;
+    maxQueueWaitMs?: number;
     checkJsonError?: (text: string, contentType: string, status: number) => MarketDataProviderError | null;
   }
 ): Promise<{ text: string; contentType: string; status: number }> {
@@ -295,7 +297,7 @@ async function executeWithResilience(
       | { ok: true; text: string; contentType: string; status: number }
       | { ok: false; error: MarketDataProviderError; retryAfter?: string | null };
 
-    await client.acquire();
+    await client.acquire(init?.maxQueueWaitMs);
     try {
       client.recordAttempt();
       const timeoutMs = init?.timeoutMs ?? client.defaultTimeoutMs;
@@ -451,6 +453,37 @@ export class RateLimitedHttpRunner {
     };
   }
 
+  getQueueDepth(): number {
+    return this.queue.length;
+  }
+
+  getEstimatedQueueWaitMs(now = Date.now()): number {
+    const queuedAhead = this.queue.length + (this.activeCount >= this.maxConcurrent ? 1 : 0);
+    let waitMs = queuedAhead * this.minIntervalMs;
+
+    if (this.maxRequestsPerMinute !== null) {
+      const cutoff = now - this.rateLimitWindowMs;
+      while (this.windowTimestamps.length > 0 && this.windowTimestamps[0] <= cutoff) {
+        this.windowTimestamps.shift();
+      }
+      const availableNow = Math.max(0, this.maxRequestsPerMinute - this.windowTimestamps.length);
+      if (queuedAhead >= availableNow) {
+        const slotIdx = queuedAhead - availableNow;
+        if (slotIdx < this.windowTimestamps.length) {
+          const windowWait = Math.max(0, this.windowTimestamps[slotIdx] + this.rateLimitWindowMs - now);
+          waitMs = Math.max(waitMs, windowWait);
+        } else if (this.windowTimestamps.length > 0) {
+          const cycles = Math.floor(slotIdx / this.maxRequestsPerMinute);
+          const remIdx = slotIdx % this.maxRequestsPerMinute;
+          const baseWait = Math.max(0, this.windowTimestamps[remIdx] + this.rateLimitWindowMs - now);
+          waitMs = Math.max(waitMs, baseWait + cycles * this.rateLimitWindowMs);
+        }
+      }
+    }
+
+    return waitMs;
+  }
+
   private paceRequest(): Promise<void> {
     const run = async () => {
       if (this.maxRequestsPerMinute !== null) {
@@ -489,7 +522,20 @@ export class RateLimitedHttpRunner {
     return next;
   }
 
-  acquire = async (): Promise<void> => {
+  acquire = async (maxQueueWaitMs?: number): Promise<void> => {
+    if (maxQueueWaitMs !== undefined) {
+      const estWaitMs = this.getEstimatedQueueWaitMs();
+      if (estWaitMs > maxQueueWaitMs) {
+        throw new MarketDataProviderError(
+          `${this.providerName} rate-limit queue saturated (~${Math.ceil(estWaitMs)}ms > ${maxQueueWaitMs}ms budget)`,
+          {
+            code: 'TIMEOUT',
+            provider: this.providerName,
+            retryable: false
+          }
+        );
+      }
+    }
     if (this.activeCount >= this.maxConcurrent) {
       await new Promise<void>((resolve) => this.queue.push(resolve));
     }
@@ -513,6 +559,7 @@ export class RateLimitedHttpRunner {
     init?: {
       headers?: Record<string, string>;
       timeoutMs?: number;
+      maxQueueWaitMs?: number;
       checkJsonError?: (text: string, contentType: string, status: number) => MarketDataProviderError | null;
     }
   ): Promise<T> {
@@ -1136,7 +1183,14 @@ export const TWELVE_DATA_EXCHANGE_BY_MIC: Record<string, string> = {
 const YAHOO_EXCHANGE_SUFFIX_RE =
   /\.(NS|BO|L|DE|PA|AS|BR|LS|IR|VI|WA|IS|SW|CO|ST|OL|HE|MC|MI|T|HK|KS|KQ|TW|TO|AX|NZ|SI|KL|BK|SA|SS|SZ|JO|MX|JK)$/i;
 
-export function mapTickerToTwelveDataSymbol(ticker: string, exchangeHint?: string): string {
+export interface TwelveDataQueryParams {
+  symbol: string;
+  exchange?: string;
+  qualifiedSymbol: string;
+  mic: string;
+}
+
+export function mapTickerToTwelveDataParams(ticker: string, exchangeHint?: string): TwelveDataQueryParams {
   const upper = ticker.trim().toUpperCase();
   const micInfo = resolveExchangeMicInfo(upper, exchangeHint);
   const mic = micInfo.mic;
@@ -1144,12 +1198,29 @@ export function mapTickerToTwelveDataSymbol(ticker: string, exchangeHint?: strin
   const baseSymbol = upper.replace(YAHOO_EXCHANGE_SUFFIX_RE, '');
 
   if (tdExchange === undefined) {
-    return upper;
+    return {
+      symbol: upper,
+      qualifiedSymbol: upper,
+      mic
+    };
   }
   if (!tdExchange) {
-    return baseSymbol;
+    return {
+      symbol: baseSymbol,
+      qualifiedSymbol: baseSymbol,
+      mic
+    };
   }
-  return `${baseSymbol}:${tdExchange}`;
+  return {
+    symbol: baseSymbol,
+    exchange: tdExchange,
+    qualifiedSymbol: `${baseSymbol}:${tdExchange}`,
+    mic
+  };
+}
+
+export function mapTickerToTwelveDataSymbol(ticker: string, exchangeHint?: string): string {
+  return mapTickerToTwelveDataParams(ticker, exchangeHint).qualifiedSymbol;
 }
 
 /**
@@ -1167,6 +1238,10 @@ export class TwelveDataMarketDataProvider implements MarketDataProvider {
   private readonly apiKey: string;
   private readonly http: RateLimitedHttpRunner;
   private readonly yahooFallback: YahooFinanceMarketDataProvider;
+  private readonly historyCache = new Map<string, CacheEntry<MarketHistoryFetchResult>>();
+  private readonly quoteCache = new Map<string, CacheEntry<MarketQuoteFetchResult>>();
+  private readonly inFlightHistory = new Map<string, Promise<MarketHistoryFetchResult>>();
+  private readonly inFlightQuote = new Map<string, Promise<MarketQuoteFetchResult>>();
 
   constructor(options: TwelveDataProviderOptions) {
     this.apiKey = (options.apiKey || '').trim();
@@ -1202,11 +1277,19 @@ export class TwelveDataMarketDataProvider implements MarketDataProvider {
   }
 
   clearCache(): void {
+    this.historyCache.clear();
+    this.quoteCache.clear();
+    this.inFlightHistory.clear();
+    this.inFlightQuote.clear();
     this.yahooFallback.clearCache();
   }
 
   toTwelveDataSymbol(ticker: string, exchangeHint?: string): string {
     return mapTickerToTwelveDataSymbol(ticker, exchangeHint);
+  }
+
+  toTwelveDataParams(ticker: string, exchangeHint?: string): TwelveDataQueryParams {
+    return mapTickerToTwelveDataParams(ticker, exchangeHint);
   }
 
   private checkTwelveDataRateLimitJson = (text: string): MarketDataProviderError | null => {
@@ -1233,163 +1316,233 @@ export class TwelveDataMarketDataProvider implements MarketDataProvider {
 
   async getHistory(ticker: string, days = 250, metaOverride?: TickerMeta): Promise<MarketHistoryFetchResult> {
     const upper = ticker.trim().toUpperCase();
-    let fallbackReason = 'TWELVE_DATA_API_KEY not configured';
-    let fallbackReasonCode: FallbackReasonCode = 'not_configured';
-
-    if (this.apiKey) {
-      const sym = this.toTwelveDataSymbol(upper, metaOverride?.exchange);
-      const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(sym)}&interval=1day&outputsize=${Math.min(5000, Math.max(30, days))}&apikey=${encodeURIComponent(this.apiKey)}`;
-      const fetchedAt = new Date().toISOString();
-
-      try {
-        const json = await this.http.fetchJson<any>(url, {
-          timeoutMs: 6000,
-          checkJsonError: this.checkTwelveDataRateLimitJson
-        });
-        if (json?.status === 'ok' && Array.isArray(json.values) && json.values.length >= 30) {
-          const bars: PriceBar[] = json.values
-            .map((row: any) => ({
-              date: String(row.datetime || '').slice(0, 10),
-              open: Number(row.open),
-              high: Number(row.high),
-              low: Number(row.low),
-              close: Number(row.close),
-              volume: Math.floor(Number(row.volume) || 0),
-              source: 'live' as const
-            }))
-            .filter((b: PriceBar) => b.date && Number.isFinite(b.close))
-            .sort((a: PriceBar, b: PriceBar) => a.date.localeCompare(b.date));
-
-          if (bars.length >= 30) {
-            return {
-              ticker: upper,
-              bars: computeAllIndicators(bars).map((b) => ({ ...b, source: 'live' as const })),
-              source: 'live',
-              dataSource: 'live',
-              provider: this.name,
-              providerLicence: this.licenceNote,
-              fetchedAt
-            };
-          }
-          fallbackReason = `Twelve Data returned insufficient bars (${bars.length}) for ${sym}`;
-          fallbackReasonCode = 'insufficient_bars';
-        } else {
-          fallbackReason = json?.message ? `Twelve Data error: ${String(json.message)}` : `Twelve Data returned non-ok status for ${sym}`;
-          fallbackReasonCode = 'upstream_error';
-        }
-      } catch (err: any) {
-        fallbackReason = err?.message || `Twelve Data request failed for ${sym}`;
-        if (err instanceof MarketDataProviderError && (err.code === 'RATE_LIMITED' || err.status === 429)) {
-          fallbackReasonCode = 'rate_limited_429';
-        } else if (err instanceof MarketDataProviderError && (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT')) {
-          fallbackReasonCode = 'network_error';
-        } else {
-          fallbackReasonCode = 'upstream_error';
-        }
-      }
+    const cacheKey = `${upper}_${days}`;
+    const now = Date.now();
+    const cached = this.historyCache.get(cacheKey);
+    if (cached && now < cached.expiresAt) {
+      return cached.value;
     }
 
-    const yahooRes = await this.yahooFallback.getHistory(ticker, days, metaOverride);
-    const actualProvider = yahooRes.provider || this.yahooFallback.name;
-    const warning = `Twelve Data history unavailable for ${upper} (${fallbackReason}); fell back to ${actualProvider}.`;
-    console.warn(`[MarketDataProvider] ${warning}`);
+    const existing = this.inFlightHistory.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
 
-    return {
-      ...yahooRes,
-      dataSource: yahooRes.dataSource || yahooRes.source,
-      provider: actualProvider,
-      providerLicence: yahooRes.providerLicence || this.yahooFallback.licenceNote,
-      fallbackFrom: 'twelvedata',
-      fallbackReasonCode,
-      warning
-    };
+    const work = (async (): Promise<MarketHistoryFetchResult> => {
+      let fallbackReason = 'TWELVE_DATA_API_KEY not configured';
+      let fallbackReasonCode: FallbackReasonCode = 'not_configured';
+
+      if (this.apiKey) {
+        const tdParams = this.toTwelveDataParams(upper, metaOverride?.exchange);
+        const symLabel = tdParams.qualifiedSymbol;
+        const exchangeParam = tdParams.exchange ? `&exchange=${encodeURIComponent(tdParams.exchange)}` : '';
+        const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(tdParams.symbol)}${exchangeParam}&interval=1day&outputsize=${Math.min(5000, Math.max(30, days))}&apikey=${encodeURIComponent(this.apiKey)}`;
+        const fetchedAt = new Date().toISOString();
+
+        try {
+          const json = await this.http.fetchJson<any>(url, {
+            timeoutMs: 6000,
+            checkJsonError: this.checkTwelveDataRateLimitJson
+          });
+          if (json?.status === 'ok' && Array.isArray(json.values) && json.values.length >= 30) {
+            const bars: PriceBar[] = json.values
+              .map((row: any) => ({
+                date: String(row.datetime || '').slice(0, 10),
+                open: Number(row.open),
+                high: Number(row.high),
+                low: Number(row.low),
+                close: Number(row.close),
+                volume: Math.floor(Number(row.volume) || 0),
+                source: 'live' as const
+              }))
+              .filter((b: PriceBar) => b.date && Number.isFinite(b.close))
+              .sort((a: PriceBar, b: PriceBar) => a.date.localeCompare(b.date));
+
+            if (bars.length >= 30) {
+              const out: MarketHistoryFetchResult = {
+                ticker: upper,
+                bars: computeAllIndicators(bars).map((b) => ({ ...b, source: 'live' as const })),
+                source: 'live',
+                dataSource: 'live',
+                provider: this.name,
+                providerLicence: this.licenceNote,
+                fetchedAt
+              };
+              this.historyCache.set(cacheKey, { value: out, expiresAt: Date.now() + HISTORY_TTL_MS });
+              return out;
+            }
+            fallbackReason = `Twelve Data returned insufficient bars (${bars.length}) for ${symLabel}`;
+            fallbackReasonCode = 'insufficient_bars';
+          } else {
+            fallbackReason = json?.message ? `Twelve Data error: ${String(json.message)}` : `Twelve Data returned non-ok status for ${symLabel}`;
+            fallbackReasonCode = 'upstream_error';
+          }
+        } catch (err: any) {
+          fallbackReason = err?.message || `Twelve Data request failed for ${symLabel}`;
+          if (err instanceof MarketDataProviderError && (err.code === 'RATE_LIMITED' || err.status === 429)) {
+            fallbackReasonCode = 'rate_limited_429';
+          } else if (err instanceof MarketDataProviderError && (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT')) {
+            fallbackReasonCode = 'network_error';
+          } else {
+            fallbackReasonCode = 'upstream_error';
+          }
+        }
+      }
+
+      const yahooRes = await this.yahooFallback.getHistory(ticker, days, metaOverride);
+      const actualProvider = yahooRes.provider || this.yahooFallback.name;
+      const warning = `Twelve Data history unavailable for ${upper} (${fallbackReason}); fell back to ${actualProvider}.`;
+      console.warn(`[MarketDataProvider] ${warning}`);
+
+      const fallbackOut: MarketHistoryFetchResult = {
+        ...yahooRes,
+        dataSource: yahooRes.dataSource || yahooRes.source,
+        provider: actualProvider,
+        providerLicence: yahooRes.providerLicence || this.yahooFallback.licenceNote,
+        fallbackFrom: 'twelvedata',
+        fallbackReasonCode,
+        warning
+      };
+      this.historyCache.set(cacheKey, {
+        value: fallbackOut,
+        expiresAt: Date.now() + (fallbackOut.source === 'live' ? HISTORY_TTL_MS : SYNTHETIC_HISTORY_TTL_MS)
+      });
+      return fallbackOut;
+    })();
+
+    this.inFlightHistory.set(cacheKey, work);
+    try {
+      return await work;
+    } finally {
+      this.inFlightHistory.delete(cacheKey);
+    }
   }
 
   async getQuote(ticker: string, metaOverride?: TickerMeta): Promise<MarketQuoteFetchResult> {
     const upper = ticker.trim().toUpperCase();
-    let fallbackReason = 'TWELVE_DATA_API_KEY not configured';
-
-    if (this.apiKey) {
-      const sym = this.toTwelveDataSymbol(upper, metaOverride?.exchange);
-      const url = `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(sym)}&apikey=${encodeURIComponent(this.apiKey)}`;
-      const fetchedAt = new Date().toISOString();
-
-      try {
-        const json = await this.http.fetchJson<any>(url, {
-          timeoutMs: 4500,
-          checkJsonError: this.checkTwelveDataRateLimitJson
-        });
-        const closePrice = Number(json?.close ?? json?.price);
-        if (json && json.status !== 'error' && Number.isFinite(closePrice) && closePrice > 0) {
-          const prevClose = Number.isFinite(Number(json.previous_close))
-            ? Number(json.previous_close)
-            : closePrice;
-          const change = Number.isFinite(Number(json.change)) ? Number(json.change) : closePrice - prevClose;
-          const changePercent = Number.isFinite(Number(json.percent_change))
-            ? Number(json.percent_change)
-            : (change / (prevClose || 1)) * 100;
-          const micInfo = resolveExchangeMicInfo(upper, metaOverride?.exchange, json.currency);
-          const statusMeta = getExchangeMarketStatus({
-            ticker: upper,
-            exchange: micInfo.mic,
-            exchangeTimezoneName: micInfo.timezone
-          });
-
-          const quote: StockQuote = {
-            ticker: upper,
-            name: String(json.name || metaOverride?.name || upper),
-            price: Number(closePrice.toFixed(2)),
-            change: Number(change.toFixed(2)),
-            changePercent: Number(changePercent.toFixed(2)),
-            open: Number((Number(json.open) || closePrice).toFixed(2)),
-            high: Number((Number(json.high) || closePrice).toFixed(2)),
-            low: Number((Number(json.low) || closePrice).toFixed(2)),
-            previousClose: Number(prevClose.toFixed(2)),
-            high52: Number((Number(json?.fifty_two_week?.high) || closePrice * 1.25).toFixed(2)),
-            low52: Number((Number(json?.fifty_two_week?.low) || closePrice * 0.8).toFixed(2)),
-            volume: Math.floor(Number(json.volume) || 0),
-            pe: metaOverride?.pe,
-            marketCap: metaOverride?.marketCap,
-            currency: String(json.currency || metaOverride?.currency || micInfo.currency),
-            exchange: statusMeta.exchangeLabel,
-            lastUpdated: fetchedAt,
-            fetchedAt,
-            isLive: true,
-            dataSource: 'live',
-            provider: this.name,
-            exchangeTimezoneName: micInfo.timezone
-          };
-
-          return {
-            quote,
-            dataSource: 'live',
-            provider: this.name,
-            fetchedAt
-          };
-        }
-        fallbackReason = json?.message ? `Twelve Data error: ${String(json.message)}` : `Invalid Twelve Data quote payload for ${sym}`;
-      } catch (err: any) {
-        fallbackReason = err?.message || `Twelve Data quote request failed for ${sym}`;
-      }
+    const now = Date.now();
+    const cached = this.quoteCache.get(upper);
+    if (cached && now < cached.expiresAt) {
+      return cached.value;
     }
 
-    const yahooRes = await this.yahooFallback.getQuote(ticker, metaOverride);
-    const actualProvider = yahooRes.provider;
-    const warning = `Twelve Data quote unavailable for ${upper} (${fallbackReason}); fell back to ${actualProvider}.`;
-    console.warn(`[MarketDataProvider] ${warning}`);
+    const existing = this.inFlightQuote.get(upper);
+    if (existing) {
+      return existing;
+    }
 
-    return {
-      ...yahooRes,
-      provider: actualProvider,
-      fallbackFrom: 'twelvedata',
-      warning,
-      quote: {
-        ...yahooRes.quote,
+    const work = (async (): Promise<MarketQuoteFetchResult> => {
+      let fallbackReason = 'TWELVE_DATA_API_KEY not configured';
+      let fallbackReasonCode: FallbackReasonCode = 'not_configured';
+
+      if (this.apiKey) {
+        const tdParams = this.toTwelveDataParams(upper, metaOverride?.exchange);
+        const symLabel = tdParams.qualifiedSymbol;
+        const exchangeParam = tdParams.exchange ? `&exchange=${encodeURIComponent(tdParams.exchange)}` : '';
+        const url = `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(tdParams.symbol)}${exchangeParam}&apikey=${encodeURIComponent(this.apiKey)}`;
+        const fetchedAt = new Date().toISOString();
+
+        try {
+          const json = await this.http.fetchJson<any>(url, {
+            timeoutMs: 3500,
+            maxQueueWaitMs: 1500,
+            checkJsonError: this.checkTwelveDataRateLimitJson
+          });
+          const closePrice = Number(json?.close ?? json?.price);
+          if (json && json.status !== 'error' && Number.isFinite(closePrice) && closePrice > 0) {
+            const prevClose = Number.isFinite(Number(json.previous_close))
+              ? Number(json.previous_close)
+              : closePrice;
+            const change = Number.isFinite(Number(json.change)) ? Number(json.change) : closePrice - prevClose;
+            const changePercent = Number.isFinite(Number(json.percent_change))
+              ? Number(json.percent_change)
+              : (change / (prevClose || 1)) * 100;
+            const micInfo = resolveExchangeMicInfo(upper, metaOverride?.exchange, json.currency);
+            const statusMeta = getExchangeMarketStatus({
+              ticker: upper,
+              exchange: micInfo.mic,
+              exchangeTimezoneName: micInfo.timezone
+            });
+
+            const quote: StockQuote = {
+              ticker: upper,
+              name: String(json.name || metaOverride?.name || upper),
+              price: Number(closePrice.toFixed(2)),
+              change: Number(change.toFixed(2)),
+              changePercent: Number(changePercent.toFixed(2)),
+              open: Number((Number(json.open) || closePrice).toFixed(2)),
+              high: Number((Number(json.high) || closePrice).toFixed(2)),
+              low: Number((Number(json.low) || closePrice).toFixed(2)),
+              previousClose: Number(prevClose.toFixed(2)),
+              high52: Number((Number(json?.fifty_two_week?.high) || closePrice * 1.25).toFixed(2)),
+              low52: Number((Number(json?.fifty_two_week?.low) || closePrice * 0.8).toFixed(2)),
+              volume: Math.floor(Number(json.volume) || 0),
+              pe: metaOverride?.pe,
+              marketCap: metaOverride?.marketCap,
+              currency: String(json.currency || metaOverride?.currency || micInfo.currency),
+              exchange: statusMeta.exchangeLabel,
+              lastUpdated: fetchedAt,
+              fetchedAt,
+              isLive: true,
+              dataSource: 'live',
+              provider: this.name,
+              exchangeTimezoneName: micInfo.timezone
+            };
+
+            const out: MarketQuoteFetchResult = {
+              quote,
+              dataSource: 'live',
+              provider: this.name,
+              fetchedAt
+            };
+            this.quoteCache.set(upper, { value: out, expiresAt: Date.now() + QUOTE_TTL_MS });
+            return out;
+          }
+          fallbackReason = json?.message ? `Twelve Data error: ${String(json.message)}` : `Invalid Twelve Data quote payload for ${symLabel}`;
+          fallbackReasonCode = 'upstream_error';
+        } catch (err: any) {
+          fallbackReason = err?.message || `Twelve Data quote request failed for ${symLabel}`;
+          if (err instanceof MarketDataProviderError && (err.code === 'RATE_LIMITED' || err.status === 429)) {
+            fallbackReasonCode = 'rate_limited_429';
+          } else if (err instanceof MarketDataProviderError && (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT')) {
+            fallbackReasonCode = 'network_error';
+          } else {
+            fallbackReasonCode = 'upstream_error';
+          }
+        }
+      }
+
+      const yahooRes = await this.yahooFallback.getQuote(ticker, metaOverride);
+      const actualProvider = yahooRes.provider;
+      const warning = `Twelve Data quote unavailable for ${upper} (${fallbackReason}); fell back to ${actualProvider}.`;
+      console.warn(`[MarketDataProvider] ${warning}`);
+
+      const fallbackOut: MarketQuoteFetchResult = {
+        ...yahooRes,
         provider: actualProvider,
         fallbackFrom: 'twelvedata',
-        warning
-      }
-    };
+        fallbackReasonCode,
+        warning,
+        quote: {
+          ...yahooRes.quote,
+          provider: actualProvider,
+          fallbackFrom: 'twelvedata',
+          warning
+        }
+      };
+      this.quoteCache.set(upper, {
+        value: fallbackOut,
+        expiresAt: Date.now() + (fallbackOut.dataSource === 'live' ? QUOTE_TTL_MS : 5000)
+      });
+      return fallbackOut;
+    })();
+
+    this.inFlightQuote.set(upper, work);
+    try {
+      return await work;
+    } finally {
+      this.inFlightQuote.delete(upper);
+    }
   }
 
   async getIndexQuote(symbol: string, cfg: MacroIndexConfig): Promise<MarketIndexItem> {

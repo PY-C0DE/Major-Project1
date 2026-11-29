@@ -437,6 +437,6 @@ describe('Task 4: Strictly causal sentiment features & paired walk-forward ablat
     assert.equal(fullAblation.priceOnly!.samples, fullAblation.pricePlusSentiment!.samples);
     assert.equal(fullAblation.priceOnly!.distinctDates, fullAblation.pricePlusSentiment!.distinctDates);
     assert.ok(fullAblation.pairedDiff!.maeDiffCI95 && fullAblation.pairedDiff!.maeDiffCI95.length === 2);
-    assert.equal(fullAblation.pairedDiff!.directionalAccuracyDiffCI95.length, 2);
+    assert.ok(fullAblation.pairedDiff!.directionalAccuracyDiffCI95 && fullAblation.pairedDiff!.directionalAccuracyDiffCI95.length === 2);
   });
 });

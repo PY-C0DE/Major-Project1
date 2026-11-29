@@ -69,6 +69,7 @@ export const profileUpdateSchema = z
     avatarUrl: z.string().trim().max(2000).nullable().optional(),
     currencyPreference: z.string().trim().min(3).max(8).optional(),
     defaultExchange: z.string().trim().min(2).max(20).optional(),
+    preferredTicker: z.string().trim().min(1).max(24).optional(),
     confidenceLevel: z.coerce.number().min(50).max(99).optional(),
     twoFactorEnabled: z.boolean().optional(),
     notifications: z

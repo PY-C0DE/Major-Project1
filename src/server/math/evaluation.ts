@@ -602,6 +602,8 @@ export function runModelEvaluation(
   let sumPctError = 0;
   let inBoundsCount = 0;
   let prodDirCount = 0;
+  let flatDaysExcluded = 0;
+  let dirEligibleCount = 0;
 
   // Actual mean for R^2 calculation
   let testSumActual = 0;
@@ -652,13 +654,6 @@ export function runModelEvaluation(
     sumSqError += sqErr;
     sumPctError += pctErr;
 
-    const actualDiff = actual - prevClose;
-    const predDiff = predicted - prevClose;
-    const modelHit = (actualDiff >= 0 && predDiff >= 0) || (actualDiff < 0 && predDiff < 0);
-    if (modelHit) {
-      prodDirCount++;
-    }
-
     // Conformal uncertainty envelope for this backtest bar
     const blendedVol = getVol(i - 1);
     const adaptiveBand = qNorm * prevClose * blendedVol;
@@ -681,9 +676,6 @@ export function runModelEvaluation(
     baselineSmaAbs += smaAbs;
     baselineSmaSq += smaAbs * smaAbs;
     baselineSmaPct += actual !== 0 ? smaAbs / actual : 0;
-    if ((actualDiff >= 0 && smaDiff >= 0) || (actualDiff < 0 && smaDiff < 0)) {
-      baselineSmaDirCount++;
-    }
 
     // Baseline 2: Plain Linear Model (OLS)
     const lagPrev = bars[i - 2]?.close ?? prevClose;
@@ -695,9 +687,6 @@ export function runModelEvaluation(
     baselineLinAbs += linAbs;
     baselineLinSq += linAbs * linAbs;
     baselineLinPct += actual !== 0 ? linAbs / actual : 0;
-    if ((actualDiff >= 0 && linDiff >= 0) || (actualDiff < 0 && linDiff < 0)) {
-      baselineLinDirCount++;
-    }
 
     // Baseline 3: Naive Last-Price (Random walk: pred = prevClose; same MAPE formula & window; directional accuracy is n/a)
     const rwAbs = Math.abs(actual - prevClose);
@@ -705,24 +694,43 @@ export function runModelEvaluation(
     baselineRwSq += rwAbs * rwAbs;
     baselineRwPct += actual !== 0 ? rwAbs / actual : 0;
 
-    // Baseline 4: Always-Up Directional Baseline (predicts positive move every session)
-    const alwaysUpHit = actualDiff > 0;
-    if (alwaysUpHit) {
-      baselineAlwaysUpDirCount++;
-    }
+    // Directional accuracy: exclude flat days (actualDiff === 0) identically across model, Always-Up, Persistence, SMA, and OLS
+    const actualDiff = actual - prevClose;
+    const predDiff = predicted - prevClose;
+    if (actualDiff === 0) {
+      flatDaysExcluded++;
+    } else {
+      dirEligibleCount++;
+      const modelHit = (actualDiff > 0 && predDiff > 0) || (actualDiff < 0 && predDiff < 0);
+      if (modelHit) {
+        prodDirCount++;
+      }
+      if ((actualDiff > 0 && smaDiff > 0) || (actualDiff < 0 && smaDiff < 0)) {
+        baselineSmaDirCount++;
+      }
+      if ((actualDiff > 0 && linDiff > 0) || (actualDiff < 0 && linDiff < 0)) {
+        baselineLinDirCount++;
+      }
 
-    dailyHits.push({
-      date: currBar.date,
-      modelHit,
-      alwaysUpHit
-    });
+      // Baseline 4: Always-Up Directional Baseline (scored on same non-flat days)
+      const alwaysUpHit = actualDiff > 0;
+      if (alwaysUpHit) {
+        baselineAlwaysUpDirCount++;
+      }
 
-    // Baseline 5: Persistence Directional Baseline (predicts same sign as prior day move)
-    if (i >= 2 && bars[i - 2]?.close !== undefined) {
-      const priorDiff = prevClose - bars[i - 2].close;
-      baselinePersistEligible++;
-      if (Math.sign(actualDiff) === Math.sign(priorDiff)) {
-        baselinePersistDirCount++;
+      dailyHits.push({
+        date: currBar.date,
+        modelHit,
+        alwaysUpHit
+      });
+
+      // Baseline 5: Persistence Directional Baseline (scored on same non-flat days)
+      if (i >= 2 && bars[i - 2]?.close !== undefined) {
+        const priorDiff = prevClose - bars[i - 2].close;
+        baselinePersistEligible++;
+        if (Math.sign(actualDiff) === Math.sign(priorDiff)) {
+          baselinePersistDirCount++;
+        }
       }
     }
 
@@ -765,8 +773,17 @@ export function runModelEvaluation(
   // Real Conformal Empirical Coverage
   const conformalCoverage = Number(((inBoundsCount / testSize) * 100).toFixed(1));
 
-  // Real Directional trajectory accuracy
-  const directionalAccuracy = Number(((prodDirCount / testSize) * 100).toFixed(1));
+  // Flag assets with > 10% flat days as lowActivity; produce no directional result when 0 non-flat days exist
+  const lowActivity = testSize > 0 && flatDaysExcluded * 10 > testSize;
+  const hasDirectionalResult = dirEligibleCount > 0;
+
+  // Real Directional trajectory accuracy (strictly over non-flat days)
+  const directionalAccuracy: number | null = hasDirectionalResult
+    ? Number(((prodDirCount / dirEligibleCount) * 100).toFixed(1))
+    : null;
+  const alwaysUpAccuracy: number | null = hasDirectionalResult
+    ? Number(((baselineAlwaysUpDirCount / dirEligibleCount) * 100).toFixed(1))
+    : null;
 
   // Baseline Model Comparisons calculated purely on the same test split
   const comparison: ModelComparisonItem[] = [
@@ -792,7 +809,9 @@ export function runModelEvaluation(
       priceAccuracy: smaPriceAccuracy,
       maeSkillVsNaive: naiveMae > 0 ? 1 - smaMae / naiveMae : null,
       rmseSkillVsNaive: naiveRmse > 0 ? 1 - smaRmse / naiveRmse : null,
-      directionalAccuracy: Number(((baselineSmaDirCount / testSize) * 100).toFixed(1)),
+      directionalAccuracy: hasDirectionalResult
+        ? Number(((baselineSmaDirCount / dirEligibleCount) * 100).toFixed(1))
+        : null,
       trainingTimeSec: 0.01,
       isProduction: false
     },
@@ -805,7 +824,9 @@ export function runModelEvaluation(
       priceAccuracy: linPriceAccuracy,
       maeSkillVsNaive: naiveMae > 0 ? 1 - linMae / naiveMae : null,
       rmseSkillVsNaive: naiveRmse > 0 ? 1 - linRmse / naiveRmse : null,
-      directionalAccuracy: Number(((baselineLinDirCount / testSize) * 100).toFixed(1)),
+      directionalAccuracy: hasDirectionalResult
+        ? Number(((baselineLinDirCount / dirEligibleCount) * 100).toFixed(1))
+        : null,
       trainingTimeSec: 0.02,
       isProduction: false
     },
@@ -831,7 +852,7 @@ export function runModelEvaluation(
       priceAccuracy: null,
       maeSkillVsNaive: null,
       rmseSkillVsNaive: null,
-      directionalAccuracy: Number(((baselineAlwaysUpDirCount / testSize) * 100).toFixed(1)),
+      directionalAccuracy: alwaysUpAccuracy,
       trainingTimeSec: 0.00,
       isProduction: false
     },
@@ -844,7 +865,7 @@ export function runModelEvaluation(
       priceAccuracy: null,
       maeSkillVsNaive: null,
       rmseSkillVsNaive: null,
-      directionalAccuracy: baselinePersistEligible > 0
+      directionalAccuracy: hasDirectionalResult && baselinePersistEligible > 0
         ? Number(((baselinePersistDirCount / baselinePersistEligible) * 100).toFixed(1))
         : null,
       trainingTimeSec: 0.00,
@@ -854,36 +875,41 @@ export function runModelEvaluation(
 
   const featureImportance = computeModelFeatureImportance(ensembleModel, bars, ticker);
 
-  const alwaysUpAccuracy = Number(((baselineAlwaysUpDirCount / testSize) * 100).toFixed(1));
   const testWindowStart = backtestSeries[0]?.date || bars[testStartIndex]?.date || '';
   const testWindowEnd = backtestSeries[backtestSeries.length - 1]?.date || bars[n - 1]?.date || '';
-  const singleBootstrap = computeDateClusteredBootstrapCI([dailyHits]);
-  const singleWin = prodDirCount > baselineAlwaysUpDirCount ? 1 : 0;
-  const singleLoss = prodDirCount < baselineAlwaysUpDirCount ? 1 : 0;
-  const singleTie = prodDirCount === baselineAlwaysUpDirCount ? 1 : 0;
 
-  const directionalStats: PooledDirectionalStats = {
-    totalTestPredictions: testSize,
-    modelHits: prodDirCount,
-    alwaysUpHits: baselineAlwaysUpDirCount,
-    pooledDirectionalAccuracyPct: Number(((prodDirCount / testSize) * 100).toFixed(2)),
-    pooledAlwaysUpAccuracyPct: Number(((baselineAlwaysUpDirCount / testSize) * 100).toFixed(2)),
-    wilson95CI: computeWilson95Interval(prodDirCount, testSize),
-    binomialPValueVsAlwaysUp: computeBinomialOneSidedPValue(
-      prodDirCount,
-      testSize,
-      baselineAlwaysUpDirCount / Math.max(1, testSize)
-    ),
-    directionalEdgeVsAlwaysUpPct: singleBootstrap.pointEdgePct,
-    directionalEdgeVsAlwaysUp95CI: singleBootstrap.ci95,
-    bootstrapProbEdgePositive: singleBootstrap.probEdgePositive,
-    bootstrapResamples: singleBootstrap.resamples,
-    bootstrapSeed: singleBootstrap.seed,
-    signTestWins: singleWin,
-    signTestLosses: singleLoss,
-    signTestTies: singleTie,
-    signTestPValue: computeTwoSidedSignTestPValue(singleWin, singleLoss)
-  };
+  let directionalStats: PooledDirectionalStats | undefined;
+  if (hasDirectionalResult) {
+    const singleBootstrap = computeDateClusteredBootstrapCI([dailyHits]);
+    const singleWin = prodDirCount > baselineAlwaysUpDirCount ? 1 : 0;
+    const singleLoss = prodDirCount < baselineAlwaysUpDirCount ? 1 : 0;
+    const singleTie = prodDirCount === baselineAlwaysUpDirCount ? 1 : 0;
+
+    directionalStats = {
+      totalTestPredictions: dirEligibleCount,
+      modelHits: prodDirCount,
+      alwaysUpHits: baselineAlwaysUpDirCount,
+      pooledDirectionalAccuracyPct: Number(((prodDirCount / dirEligibleCount) * 100).toFixed(2)),
+      pooledAlwaysUpAccuracyPct: Number(((baselineAlwaysUpDirCount / dirEligibleCount) * 100).toFixed(2)),
+      wilson95CI: computeWilson95Interval(prodDirCount, dirEligibleCount),
+      flatDaysExcluded,
+      binomialPValueVsAlwaysUp: computeBinomialOneSidedPValue(
+        prodDirCount,
+        dirEligibleCount,
+        baselineAlwaysUpDirCount / dirEligibleCount
+      ),
+      directionalEdgeVsAlwaysUpPct: singleBootstrap.pointEdgePct,
+      directionalEdgeVsAlwaysUp95CI: singleBootstrap.ci95,
+      bootstrapProbEdgePositive: singleBootstrap.probEdgePositive,
+      bootstrapResamples: singleBootstrap.resamples,
+      bootstrapSeed: singleBootstrap.seed,
+      signTestWins: singleWin,
+      signTestLosses: singleLoss,
+      signTestTies: singleTie,
+      signTestPValue: computeTwoSidedSignTestPValue(singleWin, singleLoss)
+    };
+  }
+
   const summaryStats = {
     priceAccuracy: computeSummaryStats([priceAccuracy]),
     naivePriceAccuracy: computeSummaryStats([naivePriceAccuracy]),
@@ -891,7 +917,7 @@ export function runModelEvaluation(
     naiveMape: computeSummaryStats([naiveMape]),
     maeSkillVsNaive: maeSkillVsNaive !== null ? computeSummaryStats([maeSkillVsNaive], 6) : null,
     rmseSkillVsNaive: rmseSkillVsNaive !== null ? computeSummaryStats([rmseSkillVsNaive], 6) : null,
-    directionalAccuracy: computeSummaryStats([directionalAccuracy]),
+    directionalAccuracy: directionalAccuracy !== null ? computeSummaryStats([directionalAccuracy]) : null,
     conformalCoverage: computeSummaryStats([conformalCoverage])
   };
 
@@ -919,6 +945,9 @@ export function runModelEvaluation(
     beatNaiveLabel: `${beatNaiveCount} of 1`,
     directionalAccuracy,
     alwaysUpAccuracy,
+    flatDaysExcluded,
+    directionalEligibleDays: dirEligibleCount,
+    lowActivity,
     priceAccuracy,
     conformalCoverage,
     totalBacktestSamples: testSize,
@@ -926,7 +955,7 @@ export function runModelEvaluation(
     testWindowEnd,
     testWindowDays: testSize,
     summaryStats,
-    directionalStats,
+    ...(directionalStats ? { directionalStats } : {}),
     dailyHits,
     gitCommit: resolveGitCommit(),
     evaluatedAt: new Date().toISOString(),
@@ -1152,7 +1181,10 @@ export async function computeProjectWideAccuracy(
     const avgRmse = !isMixedCurrency && rmseValues.length === sampleCount
       ? rmseValues.reduce((a, b) => a + b, 0) / sampleCount
       : null;
-    const avgDir = evaluatedResults.reduce((a, b) => a + b.directionalAccuracy, 0) / sampleCount;
+    const dirVals = evaluatedResults
+      .filter(r => !r.lowActivity && r.directionalAccuracy != null)
+      .map(r => r.directionalAccuracy as number);
+    const avgDir = dirVals.length > 0 ? dirVals.reduce((a, b) => a + b, 0) / dirVals.length : null;
     const covs = evaluatedResults.map(r => r.conformalCoverage).filter((v): v is number => v !== undefined);
     const avgCov = covs.length > 0 ? covs.reduce((a, b) => a + b, 0) / covs.length : 0;
 
@@ -1176,7 +1208,7 @@ export async function computeProjectWideAccuracy(
       evaluatedAssetsCount: sampleCount,
       mae: avgMae,
       rmse: avgRmse,
-      directionalAccuracyPct: Number(avgDir.toFixed(1)),
+      directionalAccuracyPct: avgDir !== null ? Number(avgDir.toFixed(1)) : null,
       conformalCoveragePct: Number(avgCov.toFixed(1)),
       summaryStats: {
         priceAccuracy: computeSummaryStats(priceAccs),
@@ -1244,6 +1276,8 @@ function summarizeAblationArm(
   let sumNaivePct = 0;
   let dirHits = 0;
   let alwaysUpHits = 0;
+  let dirEligible = 0;
+  let flatDaysExcluded = 0;
   let inBounds = 0;
 
   const seriesByTicker = new Map<string, DailyHitRecord[]>();
@@ -1263,17 +1297,23 @@ function summarizeAblationArm(
     sumNaiveSq += nAbs * nAbs;
     sumNaivePct += o.actual !== 0 ? nAbs / o.actual : 0;
 
-    const actualDiff = o.actual - o.prevClose;
-    const predDiff = pred - o.prevClose;
-    const modelHit = (actualDiff >= 0 && predDiff >= 0) || (actualDiff < 0 && predDiff < 0);
-    const upHit = actualDiff > 0;
-    if (modelHit) dirHits++;
-    if (upHit) alwaysUpHits++;
     if (o.actual >= lo && o.actual <= hi) inBounds++;
 
-    const list = seriesByTicker.get(o.ticker) || [];
-    list.push({ date: o.date, modelHit, alwaysUpHit: upHit });
-    seriesByTicker.set(o.ticker, list);
+    const actualDiff = o.actual - o.prevClose;
+    const predDiff = pred - o.prevClose;
+    if (actualDiff === 0) {
+      flatDaysExcluded++;
+    } else {
+      dirEligible++;
+      const modelHit = (actualDiff > 0 && predDiff > 0) || (actualDiff < 0 && predDiff < 0);
+      const upHit = actualDiff > 0;
+      if (modelHit) dirHits++;
+      if (upHit) alwaysUpHits++;
+
+      const list = seriesByTicker.get(o.ticker) || [];
+      list.push({ date: o.date, modelHit, alwaysUpHit: upHit });
+      seriesByTicker.set(o.ticker, list);
+    }
   }
 
   const distinctCurrencies = new Set(obs.map((o) => inferCurrencyFromTicker(o.ticker)));
@@ -1290,11 +1330,13 @@ function summarizeAblationArm(
   const naivePriceAccuracy = 100 - naiveMape;
   const maeSkillVsNaive = naiveMae > 0 ? 1 - mae / naiveMae : null;
   const rmseSkillVsNaive = naiveRmse > 0 ? 1 - rmse / naiveRmse : null;
-  const directionalAccuracy = Number(((dirHits / n) * 100).toFixed(1));
-  const alwaysUpAccuracy = Number(((alwaysUpHits / n) * 100).toFixed(1));
+  const directionalAccuracy = dirEligible > 0 ? Number(((dirHits / dirEligible) * 100).toFixed(1)) : null;
+  const alwaysUpAccuracy = dirEligible > 0 ? Number(((alwaysUpHits / dirEligible) * 100).toFixed(1)) : null;
   const conformalCoverage = Number(((inBounds / n) * 100).toFixed(1));
 
-  const boot = computeDateClusteredBootstrapCI(Array.from(seriesByTicker.values()), seed, resamples);
+  const boot = dirEligible > 0
+    ? computeDateClusteredBootstrapCI(Array.from(seriesByTicker.values()), seed, resamples)
+    : null;
 
   return {
     name,
@@ -1312,9 +1354,11 @@ function summarizeAblationArm(
     rmseSkillVsNaive: rmseSkillVsNaive !== null ? Number(rmseSkillVsNaive.toFixed(6)) : null,
     directionalAccuracy,
     alwaysUpAccuracy,
-    directionalEdgeVsAlwaysUpPct: boot.pointEdgePct,
-    directionalEdgeVsAlwaysUp95CI: boot.ci95,
-    conformalCoverage
+    directionalEdgeVsAlwaysUpPct: boot ? boot.pointEdgePct : null,
+    directionalEdgeVsAlwaysUp95CI: boot ? boot.ci95 : null,
+    conformalCoverage,
+    flatDaysExcluded,
+    directionalEligibleSamples: dirEligible
   };
 }
 
@@ -1496,19 +1540,25 @@ export function evaluateSentimentAblationOnSeries(
   // Paired date-clustered bootstrap for (Arm B - Arm A) differences
   const clusterMap = new Map<
     string,
-    { n: number; sumAbsDiff: number; sumDirDiff: number }
+    { n: number; dirN: number; sumAbsDiff: number; sumDirDiff: number }
   >();
+  let totalDirMatched = 0;
   for (const o of matchedObs) {
     const errA = Math.abs(o.actual - o.predA);
     const errB = Math.abs(o.actual - o.predB);
     const actualDiff = o.actual - o.prevClose;
-    const hitA = (actualDiff >= 0 && o.predA - o.prevClose >= 0) || (actualDiff < 0 && o.predA - o.prevClose < 0) ? 1 : 0;
-    const hitB = (actualDiff >= 0 && o.predB - o.prevClose >= 0) || (actualDiff < 0 && o.predB - o.prevClose < 0) ? 1 : 0;
+    const isNonFlat = actualDiff !== 0;
+    const hitA = isNonFlat && ((actualDiff > 0 && o.predA - o.prevClose > 0) || (actualDiff < 0 && o.predA - o.prevClose < 0)) ? 1 : 0;
+    const hitB = isNonFlat && ((actualDiff > 0 && o.predB - o.prevClose > 0) || (actualDiff < 0 && o.predB - o.prevClose < 0)) ? 1 : 0;
+    if (isNonFlat) totalDirMatched++;
 
-    const existing = clusterMap.get(o.date) || { n: 0, sumAbsDiff: 0, sumDirDiff: 0 };
+    const existing = clusterMap.get(o.date) || { n: 0, dirN: 0, sumAbsDiff: 0, sumDirDiff: 0 };
     existing.n += 1;
     existing.sumAbsDiff += errB - errA;
-    existing.sumDirDiff += hitB - hitA;
+    if (isNonFlat) {
+      existing.dirN += 1;
+      existing.sumDirDiff += hitB - hitA;
+    }
     clusterMap.set(o.date, existing);
   }
 
@@ -1520,16 +1570,18 @@ export function evaluateSentimentAblationOnSeries(
 
   for (let r = 0; r < resamples; r++) {
     let sN = 0;
+    let sDirN = 0;
     let sMaeDiff = 0;
     let sDirDiff = 0;
     for (let k = 0; k < clusters.length; k++) {
       const c = clusters[Math.floor(rng() * clusters.length)];
       sN += c.n;
+      sDirN += c.dirN;
       sMaeDiff += c.sumAbsDiff;
       sDirDiff += c.sumDirDiff;
     }
     bootMaeDiffs[r] = sN > 0 ? sMaeDiff / sN : 0;
-    bootDirDiffs[r] = sN > 0 ? (sDirDiff / sN) * 100 : 0;
+    bootDirDiffs[r] = sDirN > 0 ? (sDirDiff / sDirN) * 100 : 0;
   }
   bootMaeDiffs.sort((a, b) => a - b);
   bootDirDiffs.sort((a, b) => a - b);
@@ -1544,10 +1596,13 @@ export function evaluateSentimentAblationOnSeries(
         Number(linearQuantile(bootMaeDiffs, 0.025).toFixed(4)),
         Number(linearQuantile(bootMaeDiffs, 0.975).toFixed(4))
       ];
-  const directionalAccuracyDiffCI95: [number, number] = [
-    Number(linearQuantile(bootDirDiffs, 0.025).toFixed(2)),
-    Number(linearQuantile(bootDirDiffs, 0.975).toFixed(2))
-  ];
+  const directionalAccuracyDiffCI95: [number, number] | null =
+    totalDirMatched > 0
+      ? [
+          Number(linearQuantile(bootDirDiffs, 0.025).toFixed(2)),
+          Number(linearQuantile(bootDirDiffs, 0.975).toFixed(2))
+        ]
+      : null;
 
   const maeDiff =
     !ablationIsMixed && pricePlusSentiment.mae != null && priceOnly.mae != null
@@ -1557,25 +1612,30 @@ export function evaluateSentimentAblationOnSeries(
   const maeSkillDiff = Number(
     ((pricePlusSentiment.maeSkillVsNaive ?? 0) - (priceOnly.maeSkillVsNaive ?? 0)).toFixed(6)
   );
-  const directionalAccuracyDiffPp = Number(
-    (pricePlusSentiment.directionalAccuracy - priceOnly.directionalAccuracy).toFixed(2)
-  );
+  const directionalAccuracyDiffPp =
+    pricePlusSentiment.directionalAccuracy != null && priceOnly.directionalAccuracy != null
+      ? Number((pricePlusSentiment.directionalAccuracy - priceOnly.directionalAccuracy).toFixed(2))
+      : null;
   const conformalCoverageDiffPp = Number(
     (pricePlusSentiment.conformalCoverage - priceOnly.conformalCoverage).toFixed(2)
   );
 
   // Only claim statistical improvement when paired 95% CI strictly excludes 0 in the favorable direction
   const maeImprovedSignificantly = maeDiffCI95 !== null && maeDiffCI95[1] < 0;
-  const dirImprovedSignificantly = directionalAccuracyDiffCI95[0] > 0;
+  const dirImprovedSignificantly = directionalAccuracyDiffCI95 !== null && directionalAccuracyDiffCI95[0] > 0;
   const statisticallySignificantImprovement = maeImprovedSignificantly || dirImprovedSignificantly;
 
   const maeNote =
     maeDiffCI95 !== null
       ? `ΔMAE [${maeDiffCI95[0]}, ${maeDiffCI95[1]}]`
       : 'ΔMAE suppressed across mixed currencies';
+  const dirNote =
+    directionalAccuracyDiffCI95 !== null
+      ? `[${directionalAccuracyDiffCI95[0]}, ${directionalAccuracyDiffCI95[1]}]pp`
+      : 'n/a (all flat)';
   const interpretationNote = statisticallySignificantImprovement
-    ? `Adding strictly causal FinBERT/lexicon daily sentiment yielded a statistically significant improvement (paired 95% CI excludes 0: ${maeNote}, ΔDirAcc [${directionalAccuracyDiffCI95[0]}, ${directionalAccuracyDiffCI95[1]}]pp across ${matchedSamples} matched observations).`
-    : `No statistically significant improvement over price-only baseline: paired 95% bootstrap confidence intervals cross zero (${maeNote}, ΔDirAcc 95% CI [${directionalAccuracyDiffCI95[0]}, ${directionalAccuracyDiffCI95[1]}]pp across ${matchedSamples} matched observations).`;
+    ? `Adding strictly causal FinBERT/lexicon daily sentiment yielded a statistically significant improvement (paired 95% CI excludes 0: ${maeNote}, ΔDirAcc ${dirNote} across ${matchedSamples} matched observations).`
+    : `No statistically significant improvement over price-only baseline: paired 95% bootstrap confidence intervals cross zero (${maeNote}, ΔDirAcc 95% CI ${dirNote} across ${matchedSamples} matched observations).`;
 
   return {
     available: true,
@@ -1738,84 +1798,94 @@ export function computeBreakdownStatsForEvaluations(
           (subset.reduce((acc, e) => acc + (e.conformalCoverage ?? 90), 0) / count).toFixed(1)
         )
       : 0;
+
+  const totalFlatDaysExcluded = subset.reduce((acc, e) => acc + (e.flatDaysExcluded ?? 0), 0);
+  const lowActivityExcludedAssets = subset.filter((e) => Boolean(e.lowActivity));
+  const lowActivityExcludedAssetsCount = lowActivityExcludedAssets.length;
+  const lowActivityExcludedPredictionsCount = lowActivityExcludedAssets.reduce(
+    (acc, e) => acc + e.totalBacktestSamples,
+    0
+  );
+
+  const dirEligibleSubset = subset.filter(
+    (e) =>
+      !e.lowActivity &&
+      e.directionalAccuracy != null &&
+      (e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples) > 0
+  );
+  const dirCount = dirEligibleSubset.length;
   const avgDir =
-    count > 0
-      ? Number((subset.reduce((acc, e) => acc + e.directionalAccuracy, 0) / count).toFixed(1))
-      : 0;
+    dirCount > 0
+      ? Number(
+          (dirEligibleSubset.reduce((acc, e) => acc + (e.directionalAccuracy as number), 0) / dirCount).toFixed(1)
+        )
+      : null;
 
-  const pooledTotal = subset.reduce(
-    (acc, e) => acc + (e.directionalStats?.totalTestPredictions ?? e.totalBacktestSamples),
+  const pooledTotal = dirEligibleSubset.reduce(
+    (acc, e) => acc + (e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples),
     0
   );
-  const pooledModelHits = subset.reduce(
-    (acc, e) =>
-      acc +
-      (e.directionalStats?.modelHits ??
-        Math.round((e.directionalAccuracy / 100) * e.totalBacktestSamples)),
+  const pooledModelHits = dirEligibleSubset.reduce(
+    (acc, e) => {
+      const denom = e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples;
+      return (
+        acc +
+        (e.directionalStats?.modelHits ??
+          Math.round((((e.directionalAccuracy ?? 0) as number) / 100) * denom))
+      );
+    },
     0
   );
-  const pooledAlwaysUpHits = subset.reduce(
-    (acc, e) =>
-      acc +
-      (e.directionalStats?.alwaysUpHits ??
-        Math.round(((e.alwaysUpAccuracy ?? 50) / 100) * e.totalBacktestSamples)),
+  const pooledAlwaysUpHits = dirEligibleSubset.reduce(
+    (acc, e) => {
+      const denom = e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples;
+      return (
+        acc +
+        (e.directionalStats?.alwaysUpHits ??
+          Math.round(((e.alwaysUpAccuracy ?? 50) / 100) * denom))
+      );
+    },
     0
   );
-  const pooledDirPct =
-    pooledTotal > 0 ? Number(((pooledModelHits / pooledTotal) * 100).toFixed(2)) : 0;
-  const pooledAlwaysUpRate = pooledTotal > 0 ? pooledAlwaysUpHits / pooledTotal : 0.5;
-  const boot = computeDateClusteredBootstrapCI(subset.map((e) => e.dailyHits || []));
 
-  let signTestWins = 0;
-  let signTestLosses = 0;
-  let signTestTies = 0;
-  for (const e of subset) {
-    const mHits = e.directionalStats?.modelHits;
-    const aHits = e.directionalStats?.alwaysUpHits;
-    if (mHits !== undefined && aHits !== undefined) {
-      if (mHits > aHits) signTestWins++;
-      else if (mHits < aHits) signTestLosses++;
-      else signTestTies++;
-    } else {
-      const mAcc = e.directionalAccuracy;
-      const aAcc = e.alwaysUpAccuracy ?? 0;
-      if (mAcc > aAcc) signTestWins++;
-      else if (mAcc < aAcc) signTestLosses++;
-      else signTestTies++;
+  let directionalStats: PooledDirectionalStats | undefined;
+  let alwaysUpAccuracy: number | null = null;
+  if (dirCount > 0 && pooledTotal > 0) {
+    const pooledDirPct = Number(((pooledModelHits / pooledTotal) * 100).toFixed(2));
+    const pooledAlwaysUpRate = pooledAlwaysUpHits / pooledTotal;
+    alwaysUpAccuracy = Number((pooledAlwaysUpRate * 100).toFixed(2));
+    const boot = computeDateClusteredBootstrapCI(dirEligibleSubset.map((e) => e.dailyHits || []));
+
+    let signTestWins = 0;
+    let signTestLosses = 0;
+    let signTestTies = 0;
+    for (const e of dirEligibleSubset) {
+      const mHits = e.directionalStats?.modelHits;
+      const aHits = e.directionalStats?.alwaysUpHits;
+      if (mHits !== undefined && aHits !== undefined) {
+        if (mHits > aHits) signTestWins++;
+        else if (mHits < aHits) signTestLosses++;
+        else signTestTies++;
+      } else {
+        const mAcc = e.directionalAccuracy ?? 0;
+        const aAcc = e.alwaysUpAccuracy ?? 0;
+        if (mAcc > aAcc) signTestWins++;
+        else if (mAcc < aAcc) signTestLosses++;
+        else signTestTies++;
+      }
     }
-  }
 
-  return {
-    key,
-    label,
-    assetsCount: count,
-    totalTestPredictions: pooledTotal,
-    tickers: subset.map((e) => e.ticker),
-    currencies: distinctCurrencies,
-    currency,
-    mae: avgMae,
-    naiveMae: avgNaiveMae,
-    rmse: avgRmse,
-    naiveRmse: avgNaiveRmse,
-    mape: Number(avgMape.toFixed(4)),
-    naiveMape: Number(avgNaiveMape.toFixed(4)),
-    priceAccuracy: Number(avgPriceAccuracy.toFixed(4)),
-    naivePriceAccuracy: Number(avgNaivePriceAccuracy.toFixed(4)),
-    maeSkillVsNaive,
-    rmseSkillVsNaive,
-    conformalCoverage: avgConformalCoverage,
-    directionalAccuracy: avgDir,
-    alwaysUpAccuracy: Number((pooledAlwaysUpRate * 100).toFixed(2)),
-    beatNaiveCount,
-    beatNaiveLabel: `${beatNaiveCount} of ${count}`,
-    directionalStats: {
+    directionalStats = {
       totalTestPredictions: pooledTotal,
       modelHits: pooledModelHits,
       alwaysUpHits: pooledAlwaysUpHits,
       pooledDirectionalAccuracyPct: pooledDirPct,
-      pooledAlwaysUpAccuracyPct: Number((pooledAlwaysUpRate * 100).toFixed(2)),
+      pooledAlwaysUpAccuracyPct: alwaysUpAccuracy,
       wilson95CI: computeWilson95Interval(pooledModelHits, pooledTotal),
-      ...(count === 1
+      flatDaysExcluded: totalFlatDaysExcluded,
+      lowActivityExcludedAssetsCount,
+      lowActivityExcludedPredictionsCount,
+      ...(dirCount === 1
         ? {
             binomialPValueVsAlwaysUp: computeBinomialOneSidedPValue(
               pooledModelHits,
@@ -1833,7 +1903,36 @@ export function computeBreakdownStatsForEvaluations(
       signTestLosses,
       signTestTies,
       signTestPValue: computeTwoSidedSignTestPValue(signTestWins, signTestLosses)
-    }
+    };
+  }
+
+  return {
+    key,
+    label,
+    assetsCount: count,
+    totalTestPredictions: subset.reduce((acc, e) => acc + e.totalBacktestSamples, 0),
+    tickers: subset.map((e) => e.ticker),
+    currencies: distinctCurrencies,
+    currency,
+    mae: avgMae,
+    naiveMae: avgNaiveMae,
+    rmse: avgRmse,
+    naiveRmse: avgNaiveRmse,
+    mape: Number(avgMape.toFixed(4)),
+    naiveMape: Number(avgNaiveMape.toFixed(4)),
+    priceAccuracy: Number(avgPriceAccuracy.toFixed(4)),
+    naivePriceAccuracy: Number(avgNaivePriceAccuracy.toFixed(4)),
+    maeSkillVsNaive,
+    rmseSkillVsNaive,
+    conformalCoverage: avgConformalCoverage,
+    directionalAccuracy: avgDir,
+    alwaysUpAccuracy,
+    totalFlatDaysExcluded,
+    lowActivityExcludedAssetsCount,
+    lowActivityExcludedPredictionsCount,
+    beatNaiveCount,
+    beatNaiveLabel: `${beatNaiveCount} of ${count}`,
+    ...(directionalStats ? { directionalStats } : {})
   };
 }
 
@@ -2137,7 +2236,7 @@ export async function runAggregateModelEvaluation(
           if (item.evaluation.dataProviderLicence) licenceSet.add(item.evaluation.dataProviderLicence);
           if (item.evaluation.fallbackFrom) {
             fallbackFromSet.add(item.evaluation.fallbackFrom);
-            recordFallbackTelemetry(prov, item.evaluation.fallbackFrom, undefined);
+            recordFallbackTelemetry(prov, item.evaluation.fallbackFrom, item.evaluation.fallbackReasonCode as FallbackReasonCode | undefined);
           }
           if (item.evaluation.providerWarning) providerWarningSet.add(item.evaluation.providerWarning);
           evaluations.push(item.evaluation);
@@ -2168,6 +2267,9 @@ export async function runAggregateModelEvaluation(
           }
           if (item.fallbackFrom) {
             evaluation.fallbackFrom = item.fallbackFrom;
+          }
+          if (item.fallbackReasonCode) {
+            evaluation.fallbackReasonCode = item.fallbackReasonCode;
           }
           if (item.warning) {
             evaluation.providerWarning = item.warning;
@@ -2277,7 +2379,24 @@ export async function runAggregateModelEvaluation(
   const avgRmse = !isMixedCurrency && rmseVals.length === count
     ? rmseVals.reduce((acc, v) => acc + v, 0) / count
     : null;
-  const avgDir = evaluations.reduce((acc, e) => acc + e.directionalAccuracy, 0) / count;
+  const totalFlatDaysExcluded = evaluations.reduce((acc, e) => acc + (e.flatDaysExcluded ?? 0), 0);
+  const lowActivityExcludedAssets = evaluations.filter((e) => Boolean(e.lowActivity));
+  const lowActivityExcludedAssetsCount = lowActivityExcludedAssets.length;
+  const lowActivityExcludedPredictionsCount = lowActivityExcludedAssets.reduce(
+    (acc, e) => acc + e.totalBacktestSamples,
+    0
+  );
+  const directionalEvaluations = evaluations.filter(
+    (e) =>
+      !e.lowActivity &&
+      e.directionalAccuracy != null &&
+      (e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples) > 0
+  );
+  const dirEligibleAssetsCount = directionalEvaluations.length;
+  const dirValues = directionalEvaluations.map((e) => e.directionalAccuracy as number);
+  const avgDir = dirEligibleAssetsCount > 0
+    ? dirValues.reduce((acc, v) => acc + v, 0) / dirEligibleAssetsCount
+    : null;
   const totalSamples = evaluations.reduce((acc, e) => acc + e.totalBacktestSamples, 0);
 
   // Statistical summary across per-asset evaluations (mean, median, min, max)
@@ -2288,73 +2407,86 @@ export async function runAggregateModelEvaluation(
     naiveMape: computeSummaryStats(evaluations.map(e => e.naiveMape ?? e.mape)),
     maeSkillVsNaive: maeSkillValues.length > 0 ? computeSummaryStats(maeSkillValues, 6) : null,
     rmseSkillVsNaive: rmseSkillValues.length > 0 ? computeSummaryStats(rmseSkillValues, 6) : null,
-    directionalAccuracy: computeSummaryStats(evaluations.map(e => e.directionalAccuracy)),
+    directionalAccuracy: dirValues.length > 0 ? computeSummaryStats(dirValues) : null,
     conformalCoverage: computeSummaryStats(evaluations.map(e => e.conformalCoverage ?? 0))
   };
 
-  // Pooled directional inference across all out-of-sample predictions
-  const pooledTotal = evaluations.reduce(
-    (acc, e) => acc + (e.directionalStats?.totalTestPredictions ?? e.totalBacktestSamples),
+  // Pooled directional inference across all non-flat, non-lowActivity out-of-sample predictions
+  const pooledTotal = directionalEvaluations.reduce(
+    (acc, e) => acc + (e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples),
     0
   );
-  const pooledModelHits = evaluations.reduce(
-    (acc, e) => acc + (e.directionalStats?.modelHits ?? Math.round((e.directionalAccuracy / 100) * e.totalBacktestSamples)),
+  const pooledModelHits = directionalEvaluations.reduce(
+    (acc, e) => {
+      const denom = e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples;
+      return acc + (e.directionalStats?.modelHits ?? Math.round((((e.directionalAccuracy ?? 0) as number) / 100) * denom));
+    },
     0
   );
-  const pooledAlwaysUpHits = evaluations.reduce(
-    (acc, e) => acc + (e.directionalStats?.alwaysUpHits ?? Math.round(((e.alwaysUpAccuracy ?? 50) / 100) * e.totalBacktestSamples)),
+  const pooledAlwaysUpHits = directionalEvaluations.reduce(
+    (acc, e) => {
+      const denom = e.directionalStats?.totalTestPredictions ?? e.directionalEligibleDays ?? e.totalBacktestSamples;
+      return acc + (e.directionalStats?.alwaysUpHits ?? Math.round(((e.alwaysUpAccuracy ?? 50) / 100) * denom));
+    },
     0
   );
-  const pooledDirPct = pooledTotal > 0 ? Number(((pooledModelHits / pooledTotal) * 100).toFixed(2)) : 0;
-  const pooledAlwaysUpRate = pooledTotal > 0 ? pooledAlwaysUpHits / pooledTotal : 0.5;
-  const aggBootstrap = computeDateClusteredBootstrapCI(evaluations.map(e => e.dailyHits || []));
 
-  let signTestWins = 0;
-  let signTestLosses = 0;
-  let signTestTies = 0;
-  for (const e of evaluations) {
-    const mHits = e.directionalStats?.modelHits;
-    const aHits = e.directionalStats?.alwaysUpHits;
-    if (mHits !== undefined && aHits !== undefined) {
-      if (mHits > aHits) signTestWins++;
-      else if (mHits < aHits) signTestLosses++;
-      else signTestTies++;
-    } else {
-      const mAcc = e.directionalAccuracy;
-      const aAcc = e.alwaysUpAccuracy ?? 0;
-      if (mAcc > aAcc) signTestWins++;
-      else if (mAcc < aAcc) signTestLosses++;
-      else signTestTies++;
+  let directionalStats: PooledDirectionalStats | undefined;
+  if (dirEligibleAssetsCount > 0 && pooledTotal > 0) {
+    const pooledDirPct = Number(((pooledModelHits / pooledTotal) * 100).toFixed(2));
+    const pooledAlwaysUpRate = pooledAlwaysUpHits / pooledTotal;
+    const aggBootstrap = computeDateClusteredBootstrapCI(directionalEvaluations.map(e => e.dailyHits || []));
+
+    let signTestWins = 0;
+    let signTestLosses = 0;
+    let signTestTies = 0;
+    for (const e of directionalEvaluations) {
+      const mHits = e.directionalStats?.modelHits;
+      const aHits = e.directionalStats?.alwaysUpHits;
+      if (mHits !== undefined && aHits !== undefined) {
+        if (mHits > aHits) signTestWins++;
+        else if (mHits < aHits) signTestLosses++;
+        else signTestTies++;
+      } else {
+        const mAcc = e.directionalAccuracy ?? 0;
+        const aAcc = e.alwaysUpAccuracy ?? 0;
+        if (mAcc > aAcc) signTestWins++;
+        else if (mAcc < aAcc) signTestLosses++;
+        else signTestTies++;
+      }
     }
-  }
 
-  const directionalStats: PooledDirectionalStats = {
-    totalTestPredictions: pooledTotal,
-    modelHits: pooledModelHits,
-    alwaysUpHits: pooledAlwaysUpHits,
-    pooledDirectionalAccuracyPct: pooledDirPct,
-    pooledAlwaysUpAccuracyPct: Number((pooledAlwaysUpRate * 100).toFixed(2)),
-    wilson95CI: computeWilson95Interval(pooledModelHits, pooledTotal),
-    // Never emit a pooled i.i.d. binomial p-value across correlated cross-asset portfolios
-    ...(count === 1
-      ? {
-          binomialPValueVsAlwaysUp: computeBinomialOneSidedPValue(
-            pooledModelHits,
-            pooledTotal,
-            pooledAlwaysUpRate
-          )
-        }
-      : {}),
-    directionalEdgeVsAlwaysUpPct: aggBootstrap.pointEdgePct,
-    directionalEdgeVsAlwaysUp95CI: aggBootstrap.ci95,
-    bootstrapProbEdgePositive: aggBootstrap.probEdgePositive,
-    bootstrapResamples: aggBootstrap.resamples,
-    bootstrapSeed: aggBootstrap.seed,
-    signTestWins,
-    signTestLosses,
-    signTestTies,
-    signTestPValue: computeTwoSidedSignTestPValue(signTestWins, signTestLosses)
-  };
+    directionalStats = {
+      totalTestPredictions: pooledTotal,
+      modelHits: pooledModelHits,
+      alwaysUpHits: pooledAlwaysUpHits,
+      pooledDirectionalAccuracyPct: pooledDirPct,
+      pooledAlwaysUpAccuracyPct: Number((pooledAlwaysUpRate * 100).toFixed(2)),
+      wilson95CI: computeWilson95Interval(pooledModelHits, pooledTotal),
+      flatDaysExcluded: totalFlatDaysExcluded,
+      lowActivityExcludedAssetsCount,
+      lowActivityExcludedPredictionsCount,
+      // Never emit a pooled i.i.d. binomial p-value across correlated cross-asset portfolios
+      ...(dirEligibleAssetsCount === 1
+        ? {
+            binomialPValueVsAlwaysUp: computeBinomialOneSidedPValue(
+              pooledModelHits,
+              pooledTotal,
+              pooledAlwaysUpRate
+            )
+          }
+        : {}),
+      directionalEdgeVsAlwaysUpPct: aggBootstrap.pointEdgePct,
+      directionalEdgeVsAlwaysUp95CI: aggBootstrap.ci95,
+      bootstrapProbEdgePositive: aggBootstrap.probEdgePositive,
+      bootstrapResamples: aggBootstrap.resamples,
+      bootstrapSeed: aggBootstrap.seed,
+      signTestWins,
+      signTestLosses,
+      signTestTies,
+      signTestPValue: computeTwoSidedSignTestPValue(signTestWins, signTestLosses)
+    };
+  }
 
   const windowStarts = evaluations.map(e => e.testWindowStart).filter(Boolean) as string[];
   const windowEnds = evaluations.map(e => e.testWindowEnd).filter(Boolean) as string[];
@@ -2389,7 +2521,10 @@ export async function runAggregateModelEvaluation(
         if (item.mape != null) { totalMape += item.mape; mapeCount++; }
         if (item.maeSkillVsNaive != null) { totalMaeSkill += item.maeSkillVsNaive; maeSkillCount++; }
         if (item.rmseSkillVsNaive != null) { totalRmseSkill += item.rmseSkillVsNaive; rmseSkillCount++; }
-        if (item.directionalAccuracy != null) { totalDir += item.directionalAccuracy; dirCount++; }
+        if (!e.lowActivity && item.directionalAccuracy != null) {
+          totalDir += item.directionalAccuracy;
+          dirCount++;
+        }
       }
     }
 
@@ -2471,8 +2606,11 @@ export async function runAggregateModelEvaluation(
       rmseSkillVsNaive: e.rmseSkillVsNaive ?? null,
       conformalCoverage: Number((e.conformalCoverage ?? 90).toFixed(1)),
       r2: Number(e.r2.toFixed(2)),
-      directionalAccuracy: Number(e.directionalAccuracy.toFixed(1)),
-      alwaysUpAccuracy: Number((e.alwaysUpAccuracy ?? 0).toFixed(1)),
+      directionalAccuracy: e.directionalAccuracy != null ? Number(e.directionalAccuracy.toFixed(1)) : null,
+      alwaysUpAccuracy: e.alwaysUpAccuracy != null ? Number(e.alwaysUpAccuracy.toFixed(1)) : null,
+      flatDaysExcluded: e.flatDaysExcluded ?? 0,
+      directionalEligibleDays: e.directionalEligibleDays ?? e.totalBacktestSamples,
+      lowActivity: Boolean(e.lowActivity),
       samples: e.totalBacktestSamples,
       shortTestWindow: e.totalBacktestSamples < MIN_LONG_TEST_PREDICTIONS,
       rmse: e.rmse ?? 0,
@@ -2643,8 +2781,11 @@ export async function runAggregateModelEvaluation(
     rmseSkillVsNaive: avgRmseSkillVsNaive,
     beatNaiveCount,
     beatNaiveLabel,
-    directionalAccuracy: Number(avgDir.toFixed(1)),
-    alwaysUpAccuracy: directionalStats.pooledAlwaysUpAccuracyPct,
+    directionalAccuracy: avgDir !== null ? Number(avgDir.toFixed(1)) : null,
+    alwaysUpAccuracy: directionalStats ? directionalStats.pooledAlwaysUpAccuracyPct : null,
+    totalFlatDaysExcluded,
+    lowActivityExcludedAssetsCount,
+    lowActivityExcludedPredictionsCount,
     priceAccuracy: avgPriceAccuracy,
     conformalCoverage: Number(avgConformalCoverage.toFixed(1)),
     totalBacktestSamples: totalSamples,
@@ -2652,7 +2793,7 @@ export async function runAggregateModelEvaluation(
     testWindowEnd,
     testWindowDays: avgWindowDays,
     summaryStats,
-    directionalStats,
+    ...(directionalStats ? { directionalStats } : {}),
     totalAssetsCount: evaluations.length,
     isAllAssets: true,
     evaluatedAt: new Date().toISOString(),
@@ -2748,7 +2889,10 @@ export function buildModelAuditPayload(
       evaluatedAt: evaluation.evaluatedAt,
       testWindowStart: evaluation.testWindowStart,
       testWindowEnd: evaluation.testWindowEnd,
-      totalTestPredictions: evaluation.directionalStats?.totalTestPredictions ?? evaluation.totalBacktestSamples,
+      totalTestPredictions: evaluation.totalBacktestSamples,
+      totalFlatDaysExcluded: evaluation.totalFlatDaysExcluded ?? evaluation.flatDaysExcluded ?? 0,
+      lowActivityExcludedAssetsCount: evaluation.lowActivityExcludedAssetsCount ?? 0,
+      lowActivityExcludedPredictionsCount: evaluation.lowActivityExcludedPredictionsCount ?? 0,
       priceAccuracy: evaluation.priceAccuracy ?? (100 - evaluation.mape),
       naivePriceAccuracy: evaluation.naivePriceAccuracy ?? (100 - (evaluation.naiveMape ?? evaluation.mape)),
       mape: evaluation.mape,
@@ -2758,7 +2902,7 @@ export function buildModelAuditPayload(
       beatNaiveCount: evaluation.beatNaiveCount,
       beatNaiveLabel: evaluation.beatNaiveLabel,
       summaryStats: evaluation.summaryStats,
-      directionalStats: evaluation.directionalStats,
+      ...(evaluation.directionalStats ? { directionalStats: evaluation.directionalStats } : {}),
       comparison: evaluation.comparison,
       assets: evaluation.assetBreakdown || [],
       ...(evaluation.countryBreakdowns ? { countryBreakdowns: evaluation.countryBreakdowns } : {}),
@@ -2797,6 +2941,9 @@ export function buildModelAuditPayload(
     testWindowStart: evaluation.testWindowStart,
     testWindowEnd: evaluation.testWindowEnd,
     totalTestPredictions: evaluation.totalBacktestSamples,
+    totalFlatDaysExcluded: evaluation.flatDaysExcluded ?? 0,
+    lowActivityExcludedAssetsCount: evaluation.lowActivity ? 1 : 0,
+    lowActivityExcludedPredictionsCount: evaluation.lowActivity ? evaluation.totalBacktestSamples : 0,
     priceAccuracy: evaluation.priceAccuracy ?? (100 - evaluation.mape),
     naivePriceAccuracy: evaluation.naivePriceAccuracy ?? (100 - evalNaiveMape),
     mape: evaluation.mape,
@@ -2810,7 +2957,7 @@ export function buildModelAuditPayload(
       evaluation.beatNaiveLabel ??
       (evaluation.naiveMae != null && evaluation.mae != null && evaluation.mae < evaluation.naiveMae ? '1 of 1' : '0 of 1'),
     summaryStats: evaluation.summaryStats,
-    directionalStats: evaluation.directionalStats,
+    ...(evaluation.directionalStats ? { directionalStats: evaluation.directionalStats } : {}),
     comparison: evaluation.comparison,
     assets: [
       {
@@ -2828,8 +2975,11 @@ export function buildModelAuditPayload(
         rmseSkillVsNaive: evaluation.rmseSkillVsNaive ?? null,
         conformalCoverage: Number((evaluation.conformalCoverage ?? 90).toFixed(1)),
         r2: Number(evaluation.r2.toFixed(2)),
-        directionalAccuracy: Number(evaluation.directionalAccuracy.toFixed(1)),
-        alwaysUpAccuracy: Number((evaluation.alwaysUpAccuracy ?? 0).toFixed(1)),
+        directionalAccuracy: evaluation.directionalAccuracy != null ? Number(evaluation.directionalAccuracy.toFixed(1)) : null,
+        alwaysUpAccuracy: evaluation.alwaysUpAccuracy != null ? Number(evaluation.alwaysUpAccuracy.toFixed(1)) : null,
+        flatDaysExcluded: evaluation.flatDaysExcluded ?? 0,
+        directionalEligibleDays: evaluation.directionalEligibleDays ?? evaluation.totalBacktestSamples,
+        lowActivity: Boolean(evaluation.lowActivity),
         samples: evaluation.totalBacktestSamples,
         rmse: evalRmse,
         naiveRmse: evaluation.naiveRmse ?? evalRmse,

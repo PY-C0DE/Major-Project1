@@ -7,6 +7,7 @@
 import React, { useState, useEffect } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { FxProvider } from './context/FxContext';
+import { api } from './services/api';
 import {
   LayoutDashboard,
   LineChart,
@@ -42,11 +43,64 @@ import { AccountPage } from './pages/AccountPage';
 import { InvestorGuidePage } from './pages/InvestorGuidePage';
 import { LegalPage } from './pages/LegalPage';
 
+const DEFAULT_TICKER = 'RELIANCE.NS';
+const PREFERRED_TICKER_FALLBACK_KEY = 'alphaquant_preferred_ticker_v1';
+
+function getPreferredTickerKey(userId?: string): string {
+  return userId ? `alphaquant_preferred_ticker_${userId}` : 'alphaquant_preferred_ticker_guest';
+}
+
+function readStoredPreferredTicker(userId?: string): string {
+  try {
+    if (typeof window === 'undefined') return DEFAULT_TICKER;
+    const scoped = userId ? window.localStorage.getItem(getPreferredTickerKey(userId)) : null;
+    const saved = scoped || window.localStorage.getItem(PREFERRED_TICKER_FALLBACK_KEY);
+    if (saved && saved.trim().length > 0 && saved.trim().length <= 24) {
+      return saved.trim().toUpperCase();
+    }
+  } catch {}
+  return DEFAULT_TICKER;
+}
+
+async function writeStoredPreferredTicker(ticker: string, userId?: string): Promise<void> {
+  const clean = ticker.trim().toUpperCase();
+  if (!clean) return;
+  try {
+    if (typeof window !== 'undefined') {
+      if (userId) {
+        window.localStorage.setItem(getPreferredTickerKey(userId), clean);
+        const profileKey = `alphaquant_user_profile_${userId}`;
+        const rawProfile = window.localStorage.getItem(profileKey);
+        if (rawProfile) {
+          try {
+            const parsed = JSON.parse(rawProfile);
+            if (parsed && parsed.id === userId) {
+              window.localStorage.setItem(profileKey, JSON.stringify({ ...parsed, preferredTicker: clean }));
+            }
+          } catch {}
+        }
+      }
+      window.localStorage.setItem(PREFERRED_TICKER_FALLBACK_KEY, clean);
+    }
+  } catch {}
+
+  if (userId) {
+    try {
+      const saved = await api.updateProfile({ preferredTicker: clean });
+      if (typeof window !== 'undefined' && saved?.id) {
+        window.localStorage.setItem(`alphaquant_user_profile_${saved.id}`, JSON.stringify(saved));
+      }
+    } catch (err) {
+      console.warn('Preferred ticker saved locally; remote profile sync failed:', err);
+    }
+  }
+}
+
 function AppContent() {
   const { user, isAuthenticated, isLoading } = useAuth();
   // Open Home page first by default
   const [activeTab, setActiveTab] = useState<string>('home');
-  const [selectedTicker, setSelectedTicker] = useState<string>('RELIANCE.NS');
+  const [selectedTicker, setSelectedTicker] = useState<string>(() => readStoredPreferredTicker(user?.id));
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authMode, setAuthMode] = useState<AuthModalMode>('login');
   const [authTokenFromUrl, setAuthTokenFromUrl] = useState<string>('');
@@ -82,6 +136,19 @@ function AppContent() {
     }
   }, []);
 
+  // Sync saved preferred ticker whenever authenticated user or their DB profile loads/changes
+  useEffect(() => {
+    const dbPreferred = user?.preferredTicker?.trim().toUpperCase();
+    const resolved = dbPreferred || readStoredPreferredTicker(user?.id);
+    setSelectedTicker(resolved);
+    if (user?.id && dbPreferred) {
+      try {
+        window.localStorage.setItem(getPreferredTickerKey(user.id), dbPreferred);
+        window.localStorage.setItem(PREFERRED_TICKER_FALLBACK_KEY, dbPreferred);
+      } catch {}
+    }
+  }, [user?.id, user?.preferredTicker]);
+
   // When authentication status changes to true from false, default to dashboard
   useEffect(() => {
     if (isAuthenticated && activeTab === 'home') {
@@ -91,6 +158,13 @@ function AppContent() {
     }
   }, [isAuthenticated]);
 
+  const handleChangePreferredTicker = (ticker: string) => {
+    const clean = ticker.trim().toUpperCase();
+    if (!clean) return;
+    setSelectedTicker(clean);
+    writeStoredPreferredTicker(clean, user?.id);
+  };
+
   const handleSelectTicker = (ticker: string) => {
     if (!isAuthenticated) {
       setAuthTokenFromUrl('');
@@ -98,7 +172,7 @@ function AppContent() {
       setAuthModalOpen(true);
       return;
     }
-    setSelectedTicker(ticker);
+    handleChangePreferredTicker(ticker);
     setActiveTab('analysis');
   };
 
@@ -229,6 +303,8 @@ function AppContent() {
             <div key={activeTab} className="w-full min-w-0 max-w-full">
               {activeTab === 'dashboard' && (
                 <DashboardPage
+                  selectedTicker={selectedTicker}
+                  onChangeTicker={handleChangePreferredTicker}
                   onSelectTicker={handleSelectTicker}
                   onNavigate={handleTabChange}
                 />

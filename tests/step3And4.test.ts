@@ -13,6 +13,7 @@ import {
   RateLimitedHttpRunner,
   parseRetryAfterMs,
   TWELVE_DATA_EXCHANGE_BY_MIC,
+  mapTickerToTwelveDataParams,
   mapTickerToTwelveDataSymbol,
   createConfiguredMarketDataProvider,
   resetMarketDataProvider,
@@ -417,6 +418,57 @@ describe('Step 3 — MarketDataProvider Abstraction (Retries, Rate Limiting, Cac
       assert.equal(tdCalls, 2);
       assert.equal(tdRecovered.getHttpStats().primary.rateLimitedResponses, 1);
 
+      // Cached second getHistory call hits memory cache without spending an extra Twelve Data credit
+      const cachedOkRes = await tdRecovered.getHistory('AAPL', 180);
+      assert.equal(cachedOkRes.fetchedAt, okRes.fetchedAt);
+      assert.equal(tdCalls, 2);
+
+      // Interactive getQuote fails over immediately when Twelve Data RPM window is saturated instead of stalling UI
+      const saturatedTd = new TwelveDataMarketDataProvider({
+        apiKey: 'test-td-key',
+        maxRetries: 0,
+        minIntervalMs: 0,
+        maxRequestsPerMinute: 1,
+        rateLimitWindowMs: 60_000,
+        fetchFn: (async (url: string | URL | Request) => {
+          const u = String(url);
+          if (u.includes('api.twelvedata.com')) {
+            return new Response(
+              JSON.stringify({ close: '2980.50', previous_close: '2950.00', currency: 'INR', name: 'Reliance' }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              chart: {
+                result: [
+                  {
+                    meta: {
+                      regularMarketPrice: 2980.5,
+                      chartPreviousClose: 2950.0,
+                      currency: 'INR',
+                      exchangeName: 'NSI',
+                      exchangeTimezoneName: 'Asia/Kolkata',
+                      shortName: 'Reliance Industries'
+                    }
+                  }
+                ]
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }) as typeof fetch
+      });
+      const firstQuote = await saturatedTd.getQuote('TCS.NS');
+      assert.equal(firstQuote.provider, 'twelvedata');
+      // Next distinct ticker immediately fails over to Yahoo because RPM=1 window would exceed 1500ms budget
+      const startedMs = Date.now();
+      const nonBlockingSecondQuote = await saturatedTd.getQuote('RELIANCE.NS');
+      const elapsedMs = Date.now() - startedMs;
+      assert.ok(elapsedMs < 1000, `Expected saturated quote failover < 1000ms, took ${elapsedMs}ms`);
+      assert.equal(nonBlockingSecondQuote.provider, 'yahoo-finance-v8');
+      assert.equal(nonBlockingSecondQuote.fallbackFrom, 'twelvedata');
+
       // Exhausted 429 falls back cleanly to Yahoo with fallbackReasonCode='rate_limited_429'
       const exhaustedFetch: typeof fetch = (async (url: string | URL | Request) => {
         const u = String(url);
@@ -480,6 +532,149 @@ describe('Step 3 — MarketDataProvider Abstraction (Retries, Rate Limiting, Cac
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  it('sends Twelve Data symbol and exchange query parameters cleanly for .NS, .BO, .KS and global suffixes in getHistory & getQuote', async () => {
+    // 1. Unit assertions for mapTickerToTwelveDataParams across India, Korea, Europe, Japan, UK, US
+    assert.deepEqual(mapTickerToTwelveDataParams('RELIANCE.NS'), {
+      symbol: 'RELIANCE',
+      exchange: 'NSE',
+      qualifiedSymbol: 'RELIANCE:NSE',
+      mic: 'XNSE'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('TCS.BO'), {
+      symbol: 'TCS',
+      exchange: 'BSE',
+      qualifiedSymbol: 'TCS:BSE',
+      mic: 'XBOM'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('005930.KS'), {
+      symbol: '005930',
+      exchange: 'KRX',
+      qualifiedSymbol: '005930:KRX',
+      mic: 'XKRX'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('247540.KQ'), {
+      symbol: '247540',
+      exchange: 'KOSDAQ',
+      qualifiedSymbol: '247540:KOSDAQ',
+      mic: 'XKOS'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('AZN.L'), {
+      symbol: 'AZN',
+      exchange: 'LSE',
+      qualifiedSymbol: 'AZN:LSE',
+      mic: 'XLON'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('SAP.DE'), {
+      symbol: 'SAP',
+      exchange: 'XETR',
+      qualifiedSymbol: 'SAP:XETR',
+      mic: 'XETR'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('7203.T'), {
+      symbol: '7203',
+      exchange: 'TSE',
+      qualifiedSymbol: '7203:TSE',
+      mic: 'XTKS'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('AAPL'), {
+      symbol: 'AAPL',
+      qualifiedSymbol: 'AAPL',
+      mic: 'XNAS'
+    });
+    // Preserves qualifiedSymbol compatibility for mapTickerToTwelveDataSymbol
+    assert.equal(mapTickerToTwelveDataSymbol('RELIANCE.NS'), 'RELIANCE:NSE');
+    assert.equal(mapTickerToTwelveDataSymbol('TCS.BO'), 'TCS:BSE');
+    assert.equal(mapTickerToTwelveDataSymbol('005930.KS'), '005930:KRX');
+
+    // 2. Verify actual URL query strings emitted by TwelveDataMarketDataProvider.getHistory & .getQuote
+    const sampleBars = makeLiveTradingSeries(60, '2026-01-02', 3);
+    const seenUrls: string[] = [];
+    const mockFetch: typeof fetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes('/quote?')) {
+        return new Response(
+          JSON.stringify({ close: '2950.50', previous_close: '2925.00', currency: 'INR', name: 'Test Equity' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          status: 'ok',
+          values: sampleBars
+            .slice()
+            .reverse()
+            .map((b) => ({
+              datetime: b.date,
+              open: String(b.open),
+              high: String(b.high),
+              low: String(b.low),
+              close: String(b.close),
+              volume: String(b.volume)
+            }))
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const td = new TwelveDataMarketDataProvider({
+      apiKey: 'test-td-key',
+      fetchFn: mockFetch,
+      maxRetries: 0,
+      minIntervalMs: 0,
+      maxRequestsPerMinute: 100
+    });
+
+    for (const sym of ['RELIANCE.NS', 'TCS.BO', '005930.KS', 'AAPL']) {
+      await td.getHistory(sym, 60);
+      await td.getQuote(sym);
+    }
+
+    const parsedUrls = seenUrls.map((u) => new URL(u));
+    const checkEndpoint = (pathname: string, expectedSymbol: string, expectedExchange: string | null) => {
+      const match = parsedUrls.find(
+        (u) => u.pathname === pathname && u.searchParams.get('symbol') === expectedSymbol
+      );
+      assert.ok(match, `Expected ${pathname} call with symbol=${expectedSymbol}; saw ${seenUrls.join(', ')}`);
+      assert.equal(match.searchParams.get('exchange'), expectedExchange);
+    };
+
+    checkEndpoint('/time_series', 'RELIANCE', 'NSE');
+    checkEndpoint('/quote', 'RELIANCE', 'NSE');
+    checkEndpoint('/time_series', 'TCS', 'BSE');
+    checkEndpoint('/quote', 'TCS', 'BSE');
+    checkEndpoint('/time_series', '005930', 'KRX');
+    checkEndpoint('/quote', '005930', 'KRX');
+    checkEndpoint('/time_series', 'AAPL', null);
+    checkEndpoint('/quote', 'AAPL', null);
+
+    // 3. Verify fallbackByReason telemetry breakdown in buildModelAuditPayload when primary fails with 429 vs upstream_error
+    const liveSeries = makeLiveTradingSeries(180, '2025-10-01', 4);
+    clearEvaluationCaches();
+    const evalWithReasons = await runAggregateModelEvaluation(
+      async (ticker) => ({
+        ticker,
+        bars: liveSeries,
+        source: 'live',
+        dataSource: 'live',
+        provider: 'yahoo-finance-v8',
+        fallbackFrom: 'twelvedata',
+        fallbackReasonCode: ticker === 'RELIANCE.NS' ? 'rate_limited_429' : 'upstream_error',
+        fetchedAt: '2026-11-28T00:00:00.000Z'
+      }),
+      [
+        { ticker: 'RELIANCE.NS', name: 'Reliance Industries' },
+        { ticker: 'TCS.BO', name: 'TCS BSE' }
+      ]
+    );
+    assert.ok(isModelEvaluationAvailable(evalWithReasons));
+    const auditPayload = buildModelAuditPayload(evalWithReasons);
+    assert.equal(auditPayload.providerTelemetry?.fallbackByReason.rate_limited_429, 1);
+    assert.equal(auditPayload.providerTelemetry?.fallbackByReason.upstream_error, 1);
+    assert.equal(auditPayload.providerTelemetry?.fallbackTotal, 2);
+    clearEvaluationCaches();
   });
 });
 

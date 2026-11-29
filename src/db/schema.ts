@@ -30,6 +30,7 @@ export const users = pgTable('users', {
   timezone: text('timezone'),
   currencyPreference: text('currency_preference').default('INR'),
   defaultExchange: text('default_exchange').default('NSE'),
+  preferredTicker: text('preferred_ticker').default('RELIANCE.NS'),
   confidenceLevel: integer('confidence_level').default(90),
   twoFactorEnabled: boolean('two_factor_enabled').default(false),
   notifications: jsonb('notifications').$type<{

@@ -70,6 +70,8 @@ import {
 } from '../shared/macroMarkets';
 
 interface Props {
+  selectedTicker?: string;
+  onChangeTicker?: (ticker: string) => void;
   onSelectTicker: (ticker: string) => void;
   onNavigate: (tab: string) => void;
 }
@@ -108,9 +110,43 @@ const defaultQuickWatch: QuickWatchItem[] = [
   { ticker: 'INFY.NS', name: 'Infosys Ltd.', price: '₹1,915.20', priceNum: 1915.20, chg: '+1.80%', chgPct: 1.80, up: true, sector: 'Cloud & Digital', currency: 'INR' }
 ];
 
-export const DashboardPage: React.FC<Props> = ({ onSelectTicker, onNavigate }) => {
+export const DashboardPage: React.FC<Props> = ({
+  selectedTicker: propSelectedTicker,
+  onChangeTicker,
+  onSelectTicker,
+  onNavigate
+}) => {
   const { user } = useAuth();
-  const [selectedTicker, setSelectedTicker] = useState('RELIANCE.NS');
+  const [selectedTicker, setSelectedTicker] = useState(() => {
+    if (propSelectedTicker) return propSelectedTicker;
+    try {
+      const scoped = user?.id ? window.localStorage.getItem(`alphaquant_preferred_ticker_${user.id}`) : null;
+      return scoped || window.localStorage.getItem('alphaquant_preferred_ticker_v1') || 'RELIANCE.NS';
+    } catch {
+      return 'RELIANCE.NS';
+    }
+  });
+
+  useEffect(() => {
+    if (propSelectedTicker && propSelectedTicker !== selectedTicker) {
+      setSelectedTicker(propSelectedTicker);
+    }
+  }, [propSelectedTicker]);
+
+  const handleFocusTicker = (ticker: string) => {
+    const clean = ticker.trim().toUpperCase();
+    if (!clean) return;
+    setSelectedTicker(clean);
+    onChangeTicker?.(clean);
+    try {
+      if (typeof window !== 'undefined') {
+        if (user?.id) {
+          window.localStorage.setItem(`alphaquant_preferred_ticker_${user.id}`, clean);
+        }
+        window.localStorage.setItem('alphaquant_preferred_ticker_v1', clean);
+      }
+    } catch {}
+  };
   const [quote, setQuote] = useState<StockQuote | null>(null);
   const [history, setHistory] = useState<HistoricalBar[]>([]);
   const [prediction, setPrediction] = useState<ConformalPredictionResponse | null>(null);
@@ -684,8 +720,7 @@ export const DashboardPage: React.FC<Props> = ({ onSelectTicker, onNavigate }) =
               compact
               placeholder="Search company (e.g. Tata, Nvidia, Apple)..."
               onSelect={(item) => {
-                setSelectedTicker(item.ticker);
-                onSelectTicker(item.ticker);
+                handleFocusTicker(item.ticker);
               }}
             />
           </div>
@@ -697,8 +732,7 @@ export const DashboardPage: React.FC<Props> = ({ onSelectTicker, onNavigate }) =
             <button
               key={item.ticker}
               onClick={() => {
-                setSelectedTicker(item.ticker);
-                onSelectTicker(item.ticker);
+                handleFocusTicker(item.ticker);
               }}
               className={`p-2.5 sm:p-3 md:p-3.5 lg:p-4 rounded-xl sm:rounded-2xl border text-left transition-all cursor-pointer ${
                 selectedTicker === item.ticker

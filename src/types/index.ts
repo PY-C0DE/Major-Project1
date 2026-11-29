@@ -413,11 +413,13 @@ export interface SentimentAblationArmMetrics {
   naivePriceAccuracy: number;
   maeSkillVsNaive: number | null;
   rmseSkillVsNaive: number | null;
-  directionalAccuracy: number;
-  alwaysUpAccuracy: number;
-  directionalEdgeVsAlwaysUpPct: number;
-  directionalEdgeVsAlwaysUp95CI: [number, number];
+  directionalAccuracy: number | null;
+  alwaysUpAccuracy: number | null;
+  directionalEdgeVsAlwaysUpPct: number | null;
+  directionalEdgeVsAlwaysUp95CI: [number, number] | null;
   conformalCoverage: number;
+  flatDaysExcluded?: number;
+  directionalEligibleSamples?: number;
 }
 
 export interface SentimentAblationResult {
@@ -439,8 +441,8 @@ export interface SentimentAblationResult {
     maeSkillDiff: number;
     maeDiff: number | null; // plusSentiment - priceOnly (negative means lower error); null if mixed currency
     maeDiffCI95: [number, number] | null;
-    directionalAccuracyDiffPp: number;
-    directionalAccuracyDiffCI95: [number, number];
+    directionalAccuracyDiffPp: number | null;
+    directionalAccuracyDiffCI95: [number, number] | null;
     conformalCoverageDiffPp: number;
     statisticallySignificantImprovement: boolean;
   };
@@ -513,8 +515,11 @@ export interface AssetBreakdownItem {
   rmseSkillVsNaive: number | null;
   conformalCoverage: number;
   r2: number;
-  directionalAccuracy: number;
-  alwaysUpAccuracy: number;
+  directionalAccuracy: number | null;
+  alwaysUpAccuracy: number | null;
+  flatDaysExcluded?: number;
+  directionalEligibleDays?: number;
+  lowActivity?: boolean;
   samples: number;
   shortTestWindow?: boolean;
   rmse: number;
@@ -543,6 +548,9 @@ export interface PooledDirectionalStats {
   pooledDirectionalAccuracyPct: number;
   pooledAlwaysUpAccuracyPct: number;
   wilson95CI: [number, number];
+  flatDaysExcluded?: number;
+  lowActivityExcludedAssetsCount?: number;
+  lowActivityExcludedPredictionsCount?: number;
   binomialPValueVsAlwaysUp?: number | null;
   directionalEdgeVsAlwaysUpPct?: number;
   directionalEdgeVsAlwaysUp95CI?: [number, number];
@@ -593,6 +601,7 @@ export interface ModelEvaluation {
   dataProvider?: string;
   dataProviderLicence?: string;
   fallbackFrom?: string;
+  fallbackReasonCode?: string;
   providerWarning?: string;
   evaluatedAssetsCount?: number;
   skippedTickers?: SkippedTickerRecord[];
@@ -612,8 +621,14 @@ export interface ModelEvaluation {
   rmseSkillVsNaive?: number | null;
   beatNaiveCount?: number;
   beatNaiveLabel?: string;
-  directionalAccuracy: number;
-  alwaysUpAccuracy?: number;
+  directionalAccuracy: number | null;
+  alwaysUpAccuracy?: number | null;
+  flatDaysExcluded?: number;
+  totalFlatDaysExcluded?: number;
+  directionalEligibleDays?: number;
+  lowActivity?: boolean;
+  lowActivityExcludedAssetsCount?: number;
+  lowActivityExcludedPredictionsCount?: number;
   conformalCoverage?: number;
   priceAccuracy?: number;
   totalBacktestSamples: number;
@@ -627,7 +642,7 @@ export interface ModelEvaluation {
     naiveMape?: MetricSummaryStats;
     maeSkillVsNaive?: MetricSummaryStats | null;
     rmseSkillVsNaive?: MetricSummaryStats | null;
-    directionalAccuracy: MetricSummaryStats;
+    directionalAccuracy: MetricSummaryStats | null;
     conformalCoverage: MetricSummaryStats;
   };
   directionalStats?: PooledDirectionalStats;
@@ -693,11 +708,14 @@ export interface UniverseBreakdownMetrics {
   maeSkillVsNaive: number | null;
   rmseSkillVsNaive: number | null;
   conformalCoverage: number;
-  directionalAccuracy: number;
-  alwaysUpAccuracy: number;
+  directionalAccuracy: number | null;
+  alwaysUpAccuracy: number | null;
+  totalFlatDaysExcluded?: number;
+  lowActivityExcludedAssetsCount?: number;
+  lowActivityExcludedPredictionsCount?: number;
   beatNaiveCount: number;
   beatNaiveLabel: string;
-  directionalStats: PooledDirectionalStats;
+  directionalStats?: PooledDirectionalStats;
 }
 
 export interface InsufficientSampleBreakdownItem {
@@ -771,7 +789,7 @@ export interface DelistedStratumAssetReport {
   priceAccuracy?: number;
   naivePriceAccuracy?: number;
   conformalCoverage?: number;
-  directionalAccuracy?: number;
+  directionalAccuracy?: number | null;
   dataProvider?: string;
   fallbackFrom?: string;
   skipReason?: 'no_history' | 'insufficient_history' | 'synthetic_data' | 'provider_error' | 'fetch_error' | 'delisted';
@@ -807,6 +825,9 @@ export interface ModelAuditResponse {
   testWindowStart?: string;
   testWindowEnd?: string;
   totalTestPredictions?: number;
+  totalFlatDaysExcluded?: number;
+  lowActivityExcludedAssetsCount?: number;
+  lowActivityExcludedPredictionsCount?: number;
   priceAccuracy?: number;
   naivePriceAccuracy?: number;
   mape?: number;
@@ -1078,6 +1099,7 @@ export interface UserProfile {
   timezone?: string;
   currencyPreference?: 'INR' | 'USD';
   defaultExchange?: 'NSE' | 'NASDAQ';
+  preferredTicker?: string;
   confidenceLevel?: number;
   twoFactorEnabled?: boolean;
   notifications?: {
@@ -1104,7 +1126,7 @@ export interface ProjectWideAccuracyResult {
   evaluatedAssetsCount: number;
   mae: number | null;
   rmse: number | null;
-  directionalAccuracyPct: number;
+  directionalAccuracyPct: number | null;
   conformalCoveragePct: number;
   summaryStats?: {
     priceAccuracy: MetricSummaryStats;

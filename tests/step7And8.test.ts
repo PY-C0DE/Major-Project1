@@ -434,12 +434,26 @@ describe('Step 7C — Compliance Config, User Data Export & Account Deletion', (
       expiresAt: new Date(Date.now() + 3600_000).toISOString()
     });
 
+    const prefUpdate = await request(app)
+      .put('/api/auth/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ preferredTicker: 'nvda' });
+    assert.equal(prefUpdate.status, 200);
+    assert.equal(prefUpdate.body.preferredTicker, 'NVDA');
+
+    const meAfterPref = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${token}`);
+    assert.equal(meAfterPref.status, 200);
+    assert.equal(meAfterPref.body.preferredTicker, 'NVDA');
+
     const expRes = await request(app)
       .get('/api/account/export')
       .set('Authorization', `Bearer ${token}`);
     assert.equal(expRes.status, 200);
     assert.match(expRes.headers['content-disposition'] || '', /alphaquant-account-export\.json/);
     assert.equal(expRes.body.user.email, 'gdpr-user@example.com');
+    assert.equal(expRes.body.user.preferredTicker, 'NVDA');
     assert.equal(expRes.body.user.passwordHash, undefined);
     assert.equal(expRes.body.portfolio.length, 1);
     assert.ok(expRes.body.watchlist.includes('MSFT'));
@@ -712,7 +726,7 @@ describe('Step 8 — Global Universe Audit (--universe) Stratified Sampling, Bre
     assert.ok(evalRes.countryBreakdowns?.US);
     assert.equal(evalRes.countryBreakdowns.US.assetsCount, 5);
     assert.equal(evalRes.countryBreakdowns.US.currency, 'USD');
-    assert.equal(evalRes.countryBreakdowns.US.directionalStats.binomialPValueVsAlwaysUp, undefined);
+    assert.equal(evalRes.countryBreakdowns.US.directionalStats?.binomialPValueVsAlwaysUp, undefined);
     assert.equal(evalRes.countryBreakdowns.IN, undefined);
     assert.equal(evalRes.countryBreakdowns.GB, undefined);
     assert.deepEqual(
@@ -773,7 +787,7 @@ describe('Step 8 — Global Universe Audit (--universe) Stratified Sampling, Bre
     assert.equal(mixedStats.naiveMae, null);
     assert.equal(mixedStats.rmse, null);
     assert.equal(mixedStats.naiveRmse, null);
-    assert.equal(mixedStats.directionalStats.binomialPValueVsAlwaysUp, undefined);
+    assert.equal(mixedStats.directionalStats?.binomialPValueVsAlwaysUp, undefined);
     assert.ok(Number.isFinite(mixedStats.priceAccuracy));
 
     // Causal sentiment ablation + audit payload + CSV formatting

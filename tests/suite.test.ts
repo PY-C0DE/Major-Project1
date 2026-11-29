@@ -17,6 +17,8 @@ import {
   computeBinomialOneSidedPValue,
   computeDateClusteredBootstrapCI,
   computeTwoSidedSignTestPValue,
+  computeBreakdownStatsForEvaluations,
+  buildModelAuditPayload,
   isModelEvaluationAvailable
 } from '../src/server/math/evaluation';
 import {
@@ -697,6 +699,173 @@ describe('Statistical Power, 2-Year Evaluation Window, Wilson CI, Binomial Test 
       { ticker: 'SHORT.NS', reason: 'insufficient_history', barsCount: 12 },
       { ticker: 'ERR.NS', reason: 'fetch_error' }
     ]);
+    clearEvaluationCaches();
+  });
+
+  it('excludes flat days (actualDiff === 0) equally for model and baselines, returns null on fully flat series, and excludes lowActivity (>10% flat) from pooled/breakdown directional results while keeping them in CSV', async () => {
+    function buildBarsFromCloses(closes: number[], startYear = 2025): HistoricalBar[] {
+      const startMs = Date.UTC(startYear, 0, 2);
+      const bars: HistoricalBar[] = [];
+      let dayOffset = 0;
+      for (const close of closes) {
+        let d = new Date(startMs + dayOffset * 86_400_000);
+        dayOffset++;
+        while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+          d = new Date(startMs + dayOffset * 86_400_000);
+          dayOffset++;
+        }
+        const prev = bars.length > 0 ? bars[bars.length - 1].close : close;
+        const isFlat = close === prev;
+        bars.push({
+          date: d.toISOString().split('T')[0],
+          open: close,
+          high: isFlat ? close : Number((close * 1.004).toFixed(2)),
+          low: isFlat ? close : Number((close * 0.996).toFixed(2)),
+          close,
+          volume: 1_000_000
+        });
+      }
+      return bars;
+    }
+
+    // 1. Fully flat series -> no directional result anywhere
+    const flatCloses = Array.from({ length: 180 }, () => 100.0);
+    const flatComputed = computeAllIndicators(buildBarsFromCloses(flatCloses));
+    const flatEval = runModelEvaluation(flatComputed, 'FLAT.NS', 'live');
+    assert.equal(flatEval.flatDaysExcluded, flatEval.totalBacktestSamples);
+    assert.equal(flatEval.directionalEligibleDays, 0);
+    assert.equal(flatEval.lowActivity, true);
+    assert.equal(flatEval.directionalAccuracy, null);
+    assert.equal(flatEval.alwaysUpAccuracy, null);
+    assert.equal(flatEval.directionalStats, undefined);
+    assert.equal(flatEval.summaryStats?.directionalAccuracy, null);
+    for (const row of flatEval.comparison) {
+      assert.equal(row.directionalAccuracy, null, `${row.model} directionalAccuracy must be null on fully flat series`);
+    }
+
+    const flatConf = runConformalPrediction(flatComputed, 'FLAT.NS', 1);
+    if (isConformalPredictionAvailable(flatConf)) {
+      assert.equal(flatConf.directionalAccuracy, undefined);
+    }
+
+    // 2. Series with EXACT 50% flat days (60 flat / 60 upward out of 120 test bars).
+    // Model, Always-Up, and Persistence must all be scored on the EXACT same 60 non-flat days without flat-day inflation.
+    // Bars 0..199 step smoothly up every day; bars 200..259 (60 of 120 test bars = 50%) remain flat.
+    const halfFlatCloses: number[] = [];
+    let p = 100;
+    for (let i = 0; i < 260; i++) {
+      if (i > 0 && i < 200) {
+        p = Number((p * 1.015).toFixed(2));
+      }
+      halfFlatCloses.push(p);
+    }
+    const halfFlatComputed = computeAllIndicators(buildBarsFromCloses(halfFlatCloses, 2024));
+    const halfFlatEval = runModelEvaluation(halfFlatComputed, 'HALF_FLAT.NS', 'live');
+
+    assert.equal(halfFlatEval.totalBacktestSamples, 120);
+    assert.equal(halfFlatEval.flatDaysExcluded, 60, 'Expected exact 50% (60/120) flat days excluded');
+    assert.equal(halfFlatEval.directionalEligibleDays, 60);
+    assert.equal(
+      (halfFlatEval.flatDaysExcluded ?? 0) + (halfFlatEval.directionalEligibleDays ?? 0),
+      halfFlatEval.totalBacktestSamples
+    );
+    assert.equal(halfFlatEval.lowActivity, true, '>10% flat days must flag lowActivity=true');
+    assert.equal(halfFlatEval.directionalStats?.totalTestPredictions, halfFlatEval.directionalEligibleDays);
+    assert.equal(halfFlatEval.directionalStats?.flatDaysExcluded, halfFlatEval.flatDaysExcluded);
+    assert.equal(
+      halfFlatEval.directionalAccuracy,
+      halfFlatEval.alwaysUpAccuracy,
+      'On monotonically rising non-flat days with 50% flat days, model and Always-Up must score identically on non-flat days'
+    );
+    assert.equal(halfFlatEval.directionalAccuracy, 100);
+    assert.equal(halfFlatEval.alwaysUpAccuracy, 100);
+    const persistRow = halfFlatEval.comparison.find((c) => c.model.startsWith('Persistence'));
+    assert.ok(persistRow);
+    assert.equal(persistRow.directionalAccuracy, 100);
+
+    // 3. lowActivity boundary + exclusion from aggregate & breakdown directional results while retained in CSV
+    const normalCloses: number[] = [];
+    let np = 100;
+    for (let i = 0; i < 180; i++) {
+      np = Number((np * (1 + 0.005 + Math.sin(i * 0.31) * 0.012)).toFixed(2));
+      normalCloses.push(np);
+    }
+    const normalComputed = computeAllIndicators(buildBarsFromCloses(normalCloses, 2024));
+
+    // Exactly 10% flat days in 45-bar test window is max 4/45 (8.89%) -> NOT lowActivity; 5/45 (11.11%) -> lowActivity
+    const lowActBoundaryCloses: number[] = [];
+    let bp = 100;
+    for (let i = 0; i < 180; i++) {
+      // Test window is indices [135..179] (45 bars). Make 4 flat bars at 140, 145, 150, 155 -> 4/45 = 8.89% <= 10%
+      const isFlatInTest = i === 140 || i === 145 || i === 150 || i === 155;
+      if (i > 0 && !isFlatInTest) {
+        bp = Number((bp * (1 + 0.004 + Math.cos(i * 0.29) * 0.011)).toFixed(2));
+      }
+      lowActBoundaryCloses.push(bp);
+    }
+    const boundaryComputed = computeAllIndicators(buildBarsFromCloses(lowActBoundaryCloses, 2024));
+    const boundaryEval = runModelEvaluation(boundaryComputed, 'BOUND.NS', 'live');
+    assert.equal(boundaryEval.flatDaysExcluded, 4);
+    assert.equal(boundaryEval.lowActivity, false, '4/45 (8.9%) flat days must not trigger lowActivity');
+
+    // Manually verify exact 10% threshold (5/50 is not lowActivity, 6/50 is) via computeBreakdownStatsForEvaluations,
+    // and test full runAggregateModelEvaluation exclusion with HALF_FLAT.NS (lowActivity) + AAPL + BOUND.NS
+    clearEvaluationCaches();
+    const mixedUniverse = [
+      { ticker: 'NORM1', name: 'Normal One' },
+      { ticker: 'NORM2', name: 'Normal Two' },
+      { ticker: 'FLATLOW', name: 'Half Flat Low Activity' }
+    ];
+    const metaLookup = new Map([
+      ['NORM1', { name: 'Normal One', country: 'US', exchange: 'XNAS', exchangeCode: 'XNAS' }],
+      ['NORM2', { name: 'Normal Two', country: 'US', exchange: 'XNAS', exchangeCode: 'XNAS' }],
+      ['FLATLOW', { name: 'Half Flat Low Activity', country: 'US', exchange: 'XNAS', exchangeCode: 'XNAS' }]
+    ]);
+
+    const aggWithLowAct = await runAggregateModelEvaluation(
+      async (t) => ({
+        bars: t === 'FLATLOW' ? halfFlatComputed : normalComputed,
+        source: 'live' as const
+      }),
+      mixedUniverse,
+      { tickerMetaLookup: metaLookup, includeBreakdowns: true, minBreakdownAssets: 1 }
+    );
+    assert.ok(isModelEvaluationAvailable(aggWithLowAct));
+    assert.equal(aggWithLowAct.evaluatedAssetsCount, 3, 'lowActivity asset remains in evaluated asset count & CSV');
+    assert.equal(aggWithLowAct.assetBreakdown?.length, 3);
+    assert.equal(aggWithLowAct.lowActivityExcludedAssetsCount, 1);
+    assert.equal(aggWithLowAct.lowActivityExcludedPredictionsCount, halfFlatEval.totalBacktestSamples);
+    assert.equal(aggWithLowAct.totalFlatDaysExcluded, halfFlatEval.flatDaysExcluded);
+
+    const normOnlyEval = runModelEvaluation(normalComputed, 'NORM1', 'live');
+    assert.equal(
+      aggWithLowAct.directionalStats?.totalTestPredictions,
+      2 * (normOnlyEval.directionalEligibleDays ?? 0),
+      'Pooled directional predictions must exclude lowActivity FLATLOW'
+    );
+    assert.equal(
+      (aggWithLowAct.directionalStats?.signTestWins ?? 0) +
+        (aggWithLowAct.directionalStats?.signTestLosses ?? 0) +
+        (aggWithLowAct.directionalStats?.signTestTies ?? 0),
+      2,
+      'Per-asset sign test must exclude lowActivity asset'
+    );
+    assert.equal(aggWithLowAct.countryBreakdowns?.US.assetsCount, 3);
+    assert.equal(aggWithLowAct.countryBreakdowns?.US.lowActivityExcludedAssetsCount, 1);
+    assert.equal(aggWithLowAct.countryBreakdowns?.US.directionalStats?.totalTestPredictions, 2 * (normOnlyEval.directionalEligibleDays ?? 0));
+
+    // Only lowActivity assets -> breakdown directionalAccuracy & directionalStats omitted/null
+    const flatOnlyBreakdown = computeBreakdownStatsForEvaluations([halfFlatEval, flatEval], 'FLAT_GROUP', 'FLAT_GROUP');
+    assert.equal(flatOnlyBreakdown.directionalAccuracy, null);
+    assert.equal(flatOnlyBreakdown.alwaysUpAccuracy, null);
+    assert.equal(flatOnlyBreakdown.directionalStats, undefined);
+    assert.equal(flatOnlyBreakdown.lowActivityExcludedAssetsCount, 2);
+
+    const auditWithLowAct = buildModelAuditPayload(aggWithLowAct);
+    const csv = buildAuditCsv(auditWithLowAct, 'LOW_ACT_TEST');
+    assert.match(csv, /FLATLOW,/);
+    assert.match(csv, /lowActivityAssetsExcluded=1/);
+    assert.match(csv, /,true,/);
     clearEvaluationCaches();
   });
 });

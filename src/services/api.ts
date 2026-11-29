@@ -127,6 +127,38 @@ function getAuthHeaders(): HeadersInit {
   return headers;
 }
 
+async function fetchWithWarmupRetry(
+  url: string,
+  init?: RequestInit,
+  maxRetries = 2
+): Promise<Response> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const isHtmlGatewayWarmup =
+        ct.includes('text/html') &&
+        (res.ok || res.status === 502 || res.status === 503 || res.status === 504);
+      const isTransientGateway = res.status === 502 || res.status === 504;
+
+      if (!isHtmlGatewayWarmup && !isTransientGateway) {
+        return res;
+      }
+      if (attempt === maxRetries) {
+        return res;
+      }
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxRetries) {
+        throw err;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 450 * (attempt + 1)));
+  }
+  throw lastError instanceof Error ? lastError : new Error('Network request failed');
+}
+
 export const api = {
   // Authentication
   async register(name: string, email: string, password: string): Promise<{ user: UserProfile; token: string }> {
@@ -303,12 +335,12 @@ export const api = {
   },
 
   async getQuote(ticker: string): Promise<StockQuote> {
-    const res = await fetch(`${API_BASE}/stocks/${encodeURIComponent(ticker)}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/stocks/${encodeURIComponent(ticker)}`);
     return parseApiResponse<StockQuote>(res, `Failed to fetch quote for ${ticker}`);
   },
 
   async getHistory(ticker: string, days = 250): Promise<HistoricalBar[]> {
-    const res = await fetch(`${API_BASE}/stocks/${encodeURIComponent(ticker)}/history?days=${days}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/stocks/${encodeURIComponent(ticker)}/history?days=${days}`);
     return parseApiResponse<HistoricalBar[]>(res, `Failed to fetch history for ${ticker}`);
   },
 
@@ -332,7 +364,7 @@ export const api = {
 
   // Core USPs
   async getConformalPrediction(ticker: string, horizon = 1, confidence = DEFAULT_CONFORMAL_CONFIDENCE): Promise<ConformalPredictionResponse> {
-    const res = await fetch(`${API_BASE}/predictions/${encodeURIComponent(ticker)}?horizon=${horizon}&confidence=${confidence}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/predictions/${encodeURIComponent(ticker)}?horizon=${horizon}&confidence=${confidence}`);
     const parsed = await parseJsonTextSafe<ConformalPredictionResponse & { error?: string }>(res);
     if (!parsed.ok) {
       if (parsed.isHtml || res.status === 422 || res.status === 503) {
@@ -396,17 +428,17 @@ export const api = {
   },
 
   async getMarketRegime(ticker: string): Promise<MarketRegime> {
-    const res = await fetch(`${API_BASE}/regime/${encodeURIComponent(ticker)}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/regime/${encodeURIComponent(ticker)}`);
     return parseApiResponse<MarketRegime>(res, 'Failed to compute market regime');
   },
 
   async getConceptDrift(ticker: string): Promise<ConceptDriftResult> {
-    const res = await fetch(`${API_BASE}/drift/${encodeURIComponent(ticker)}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/drift/${encodeURIComponent(ticker)}`);
     return parseApiResponse<ConceptDriftResult>(res, 'Failed to run drift detection');
   },
 
   async getMarketHeadlines(): Promise<NewsItem[]> {
-    const res = await fetch(`${API_BASE}/news`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/news`);
     return parseApiResponse<NewsItem[]>(res, 'Failed to fetch market headlines');
   },
 
@@ -419,22 +451,22 @@ export const api = {
       params.set('symbols', options.symbols.join(','));
     }
     const qs = params.toString();
-    const res = await fetch(`${API_BASE}/markets/indices${qs ? `?${qs}` : ''}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/markets/indices${qs ? `?${qs}` : ''}`);
     return parseApiResponse<MarketIndexItem[]>(res, 'Failed to fetch market indices');
   },
 
   async getQuickWatch(): Promise<QuickWatchItem[]> {
-    const res = await fetch(`${API_BASE}/stocks/quick-watch`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/stocks/quick-watch`);
     return parseApiResponse<QuickWatchItem[]>(res, 'Failed to fetch quick watch stocks');
   },
 
   async getNews(ticker: string): Promise<NewsItem[]> {
-    const res = await fetch(`${API_BASE}/news/${encodeURIComponent(ticker)}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/news/${encodeURIComponent(ticker)}`);
     return parseApiResponse<NewsItem[]>(res, 'Failed to fetch news');
   },
 
   async getSentiment(ticker: string): Promise<SentimentScoreResult> {
-    const res = await fetch(`${API_BASE}/sentiment/${encodeURIComponent(ticker)}`);
+    const res = await fetchWithWarmupRetry(`${API_BASE}/sentiment/${encodeURIComponent(ticker)}`);
     return parseApiResponse<SentimentScoreResult>(res, 'Failed to compute sentiment');
   },
 
@@ -600,7 +632,7 @@ export const api = {
 
   // Earnings Calendar & Surprise Patterns
   async getEarningsCalendar(watchlistOnly = false): Promise<EarningsCalendarItem[]> {
-    const res = await fetch(`${API_BASE}/earnings/calendar?watchlistOnly=${watchlistOnly}`, {
+    const res = await fetchWithWarmupRetry(`${API_BASE}/earnings/calendar?watchlistOnly=${watchlistOnly}`, {
       headers: getAuthHeaders()
     });
     return parseApiResponse<EarningsCalendarItem[]>(res, 'Failed to fetch earnings calendar data');

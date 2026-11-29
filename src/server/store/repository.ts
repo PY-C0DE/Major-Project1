@@ -195,6 +195,7 @@ export const defaultUser: UserAccount = {
   bio: 'Institutional quantitative portfolio manager focusing on tail-risk mitigation and conformal forecast envelopes.',
   currencyPreference: 'INR',
   defaultExchange: 'NSE',
+  preferredTicker: 'RELIANCE.NS',
   confidenceLevel: 90,
   twoFactorEnabled: true,
   notifications: {
@@ -684,6 +685,7 @@ export class InMemoryRepository implements DatabaseRepository {
       avatarUrl: profile.avatarUrl || undefined,
       currencyPreference: 'USD',
       defaultExchange: 'NASDAQ',
+      preferredTicker: 'RELIANCE.NS',
       confidenceLevel: 90,
       twoFactorEnabled: false,
       notifications: {
@@ -1211,6 +1213,7 @@ export class PostgresRepository implements DatabaseRepository {
               timezone: defaultUser.timezone || null,
               currencyPreference: defaultUser.currencyPreference || 'INR',
               defaultExchange: defaultUser.defaultExchange || 'NSE',
+              preferredTicker: defaultUser.preferredTicker || 'RELIANCE.NS',
               confidenceLevel: defaultUser.confidenceLevel ?? 90,
               twoFactorEnabled: Boolean(defaultUser.twoFactorEnabled),
               notifications: defaultUser.notifications || null
@@ -1342,6 +1345,7 @@ export class PostgresRepository implements DatabaseRepository {
       timezone: row.timezone ?? undefined,
       currencyPreference: (row.currencyPreference as 'INR' | 'USD' | undefined) ?? 'INR',
       defaultExchange: (row.defaultExchange as 'NSE' | 'NASDAQ' | undefined) ?? 'NSE',
+      preferredTicker: row.preferredTicker ?? 'RELIANCE.NS',
       confidenceLevel: row.confidenceLevel ?? 90,
       twoFactorEnabled: row.twoFactorEnabled ?? false,
       notifications: row.notifications ?? {
@@ -1492,6 +1496,7 @@ export class PostgresRepository implements DatabaseRepository {
           avatarUrl: profile.avatarUrl ?? null,
           currencyPreference: 'USD',
           defaultExchange: 'NASDAQ',
+          preferredTicker: 'RELIANCE.NS',
           confidenceLevel: 90,
           twoFactorEnabled: false,
           notifications: {
@@ -1556,6 +1561,7 @@ export class PostgresRepository implements DatabaseRepository {
           timezone: user.timezone ?? null,
           currencyPreference: user.currencyPreference ?? 'INR',
           defaultExchange: user.defaultExchange ?? 'NSE',
+          preferredTicker: user.preferredTicker ?? 'RELIANCE.NS',
           confidenceLevel: user.confidenceLevel ?? 90,
           twoFactorEnabled: Boolean(user.twoFactorEnabled),
           notifications: user.notifications ?? null
@@ -1596,6 +1602,7 @@ export class PostgresRepository implements DatabaseRepository {
       if (updates.timezone !== undefined) updatePatch.timezone = updates.timezone;
       if (updates.currencyPreference !== undefined) updatePatch.currencyPreference = updates.currencyPreference;
       if (updates.defaultExchange !== undefined) updatePatch.defaultExchange = updates.defaultExchange;
+      if (updates.preferredTicker !== undefined) updatePatch.preferredTicker = updates.preferredTicker;
       if (updates.confidenceLevel !== undefined) updatePatch.confidenceLevel = updates.confidenceLevel;
       if (updates.twoFactorEnabled !== undefined) updatePatch.twoFactorEnabled = updates.twoFactorEnabled;
       if (updates.notifications !== undefined) updatePatch.notifications = updates.notifications;

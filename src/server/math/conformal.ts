@@ -160,6 +160,7 @@ export function runConformalPrediction(
   const intervalWidthPercent = Number(((intervalWidth / currentPrice) * 100).toFixed(2));
 
   // Compute true out-of-sample empirical coverage, MAPE, and directional accuracy
+  let dirEligible = 0;
   for (const item of oosPredCache) {
     const band = qNorm * item.prevPrice * item.vol;
     if (item.actual >= item.predPrice - band && item.actual <= item.predPrice + band) {
@@ -167,8 +168,11 @@ export function runConformalPrediction(
     }
     sumPctErrors += (Math.abs(item.actual - item.predPrice) / item.actual) * 100;
     const actualRet = (item.actual - item.prevPrice) / item.prevPrice;
-    if ((item.predRet >= 0 && actualRet >= 0) || (item.predRet < 0 && actualRet < 0)) {
-      dirHits++;
+    if (actualRet !== 0) {
+      dirEligible++;
+      if ((item.predRet > 0 && actualRet > 0) || (item.predRet < 0 && actualRet < 0)) {
+        dirHits++;
+      }
     }
     evaluatedSamples++;
   }
@@ -182,8 +186,8 @@ export function runConformalPrediction(
   const realMape = sumPctErrors / sampleCount;
   const priceAccuracy = Number((100 - realMape).toFixed(1));
 
-  // Directional trajectory accuracy computed on validation bars
-  const directionalAccuracy = Number(((dirHits / sampleCount) * 100).toFixed(1));
+  // Directional trajectory accuracy computed only on non-flat validation bars
+  const directionalAccuracy = dirEligible > 0 ? Number(((dirHits / dirEligible) * 100).toFixed(1)) : undefined;
 
   // 3. Feature Attributions based on normalized model factor inputs
   const rsi = latestBar.rsi14 ?? 50;

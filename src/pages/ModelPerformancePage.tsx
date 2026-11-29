@@ -861,12 +861,16 @@ export const ModelPerformancePage: React.FC = () => {
                         </span>
                       </div>
                       <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                        <span className="text-slate-500 font-semibold block mb-1">Dir. Acc &amp; Conformal Coverage Across Assets (%)</span>
+                        <span className="text-[10px] text-slate-500 font-semibold block mb-1">Dir. Acc &amp; Conformal Coverage Across Assets (%)</span>
                         <span className="text-slate-800 dark:text-slate-200 tabular-nums block">
-                          Dir Acc: Mean {metrics.summaryStats.directionalAccuracy.mean}% · Median {metrics.summaryStats.directionalAccuracy.median}%
+                          {metrics.summaryStats.directionalAccuracy
+                            ? `Dir Acc: Mean ${metrics.summaryStats.directionalAccuracy.mean}% · Median ${metrics.summaryStats.directionalAccuracy.median}%`
+                            : 'Dir Acc: n/a (all flat / lowActivity excluded)'}
                         </span>
                         <span className="text-slate-500 dark:text-slate-400 tabular-nums block">
                           Coverage: Mean {metrics.summaryStats.conformalCoverage.mean}% · Median {metrics.summaryStats.conformalCoverage.median}%
+                          {(metrics.lowActivityExcludedAssetsCount ?? 0) > 0 &&
+                            ` · Excl. lowActivity: ${metrics.lowActivityExcludedAssetsCount}a/${metrics.lowActivityExcludedPredictionsCount ?? 0}p`}
                         </span>
                       </div>
                     </div>
@@ -1405,10 +1409,18 @@ export const ModelPerformancePage: React.FC = () => {
                             {asset.conformalCoverage}%
                           </td>
                           <td className="py-3 px-4 text-right text-indigo-600 dark:text-indigo-400 tabular-nums">
-                            {asset.directionalAccuracy}%
+                            {asset.directionalAccuracy != null ? `${asset.directionalAccuracy}%` : <span className="text-slate-400">n/a</span>}
+                            {asset.lowActivity && (
+                              <span
+                                className="ml-1 px-1 py-0.2 rounded text-[9px] bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                                title={`Excluded from pooled/breakdown directional results (${asset.flatDaysExcluded ?? 0} flat days >10%)`}
+                              >
+                                lowAct
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-right text-slate-600 dark:text-slate-300 tabular-nums">
-                            {asset.alwaysUpAccuracy}%
+                            {asset.alwaysUpAccuracy != null ? `${asset.alwaysUpAccuracy}%` : <span className="text-slate-400">n/a</span>}
                           </td>
                           <td className="py-3 px-4 text-right text-slate-700 dark:text-slate-300 tabular-nums">
                             {asset.r2}
@@ -1672,10 +1684,10 @@ export const ModelPerformancePage: React.FC = () => {
                                   {arm.rmse != null ? `${arm.rmse.toFixed(2)} pts` : <span className="text-slate-400">n/a (mixed)</span>}
                                 </td>
                                 <td className="py-3 px-4 text-right text-indigo-600 dark:text-indigo-400 font-bold tabular-nums">
-                                  {arm.directionalAccuracy.toFixed(2)}%
+                                  {arm.directionalAccuracy != null ? `${arm.directionalAccuracy.toFixed(2)}%` : <span className="text-slate-400 font-normal">n/a</span>}
                                 </td>
                                 <td className="py-3 px-4 text-right text-slate-500 dark:text-slate-400 tabular-nums">
-                                  {arm.alwaysUpAccuracy.toFixed(2)}%
+                                  {arm.alwaysUpAccuracy != null ? `${arm.alwaysUpAccuracy.toFixed(2)}%` : <span className="text-slate-400">n/a</span>}
                                 </td>
                                 <td className="py-3 px-4 text-right text-slate-600 dark:text-slate-300 tabular-nums">
                                   {arm.directionalEdgeVsAlwaysUp95CI
@@ -1721,11 +1733,14 @@ export const ModelPerformancePage: React.FC = () => {
                         <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                           <div className="text-[10px] font-mono uppercase text-slate-400">Δ Directional Accuracy</div>
                           <div className="text-sm font-mono font-bold text-slate-900 dark:text-white mt-0.5">
-                            {metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffPp >= 0 ? '+' : ''}
-                            {metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffPp.toFixed(2)}%
+                            {metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffPp != null
+                              ? `${metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffPp >= 0 ? '+' : ''}${metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffPp.toFixed(2)}%`
+                              : 'n/a'}
                           </div>
                           <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                            95% CI [{metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffCI95[0].toFixed(2)}%, {metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffCI95[1].toFixed(2)}%]
+                            {metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffCI95
+                              ? `95% CI [${metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffCI95[0].toFixed(2)}%, ${metrics.sentimentAblation.pairedDiff.directionalAccuracyDiffCI95[1].toFixed(2)}%]`
+                              : 'All non-flat directional pairs unavailable'}
                           </div>
                         </div>
 

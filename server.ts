@@ -6,6 +6,7 @@
  */
 
 import express, { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -47,7 +48,10 @@ import {
   deleteAccountSchema
 } from './src/server/middleware/validation';
 import { getBackgroundJobQueue, JobQueueDriver } from './src/server/jobs/jobQueue';
-import { getMarketDataProvider } from './src/server/providers/marketDataProvider';
+import {
+  getMarketDataProvider,
+  YahooFinanceMarketDataProvider
+} from './src/server/providers/marketDataProvider';
 import {
   getMailProvider,
   buildAppBaseUrl,
@@ -476,6 +480,7 @@ app.post('/api/auth/register', validateBody(registerSchema), async (req: Request
       organization: 'Alpha Desk',
       currencyPreference: 'INR' as const,
       defaultExchange: 'NSE' as const,
+      preferredTicker: 'RELIANCE.NS',
       confidenceLevel: 90,
       twoFactorEnabled: false,
       timezone: 'Asia/Kolkata (IST)',
@@ -585,6 +590,7 @@ app.put('/api/auth/profile', authenticateToken, validateBody(profileUpdateSchema
       avatarUrl,
       currencyPreference,
       defaultExchange,
+      preferredTicker,
       confidenceLevel,
       twoFactorEnabled,
       notifications
@@ -600,6 +606,7 @@ app.put('/api/auth/profile', authenticateToken, validateBody(profileUpdateSchema
     if (avatarUrl !== undefined) updates.avatarUrl = avatarUrl;
     if (currencyPreference !== undefined) updates.currencyPreference = currencyPreference;
     if (defaultExchange !== undefined) updates.defaultExchange = defaultExchange;
+    if (preferredTicker !== undefined) updates.preferredTicker = String(preferredTicker).trim().toUpperCase();
     if (confidenceLevel !== undefined) updates.confidenceLevel = confidenceLevel;
     if (twoFactorEnabled !== undefined) updates.twoFactorEnabled = twoFactorEnabled;
     if (notifications !== undefined) updates.notifications = notifications;
@@ -1062,6 +1069,12 @@ app.get('/api/stocks/:ticker/seasonality', async (req: Request, res: Response) =
 // 3. NEWS, FINBERT SENTIMENT & LAG ANALYSIS ENDPOINTS (USP 3)
 // -------------------------------------------------------------
 
+const yahooMetricsProvider = new YahooFinanceMarketDataProvider();
+const yahooMetricsFetcher = async (ticker: string, days: number): Promise<HistoricalDataResult> => {
+  const clean = await resolveTickerOrName(ticker);
+  return yahooMetricsProvider.getHistory(clean, days);
+};
+
 async function computePooledLagResponse() {
   const sentimentMap = await buildSentimentMapFromDb();
   const tickersWithSentiment = Array.from(sentimentMap.keys());
@@ -1071,13 +1084,18 @@ async function computePooledLagResponse() {
     sentimentRecords: DailySentimentRecord[];
   }> = [];
 
+  const lagFetcher =
+    !options.fetchHistoryWithSource && getMarketDataProvider().name === 'twelvedata'
+      ? yahooMetricsFetcher
+      : fetchHistoryWithSource;
+
   const batchSize = 5;
   for (let i = 0; i < tickersWithSentiment.length; i += batchSize) {
     const batch = tickersWithSentiment.slice(i, i + batchSize);
     const fetched = await Promise.all(
       batch.map(async (t) => {
         try {
-          const { bars, source } = await fetchHistoryWithSource(t, 730);
+          const { bars, source } = await lagFetcher(t, 730);
           return { ticker: t, bars, source };
         } catch {
           return { ticker: t, bars: [], source: 'synthetic' as const };
@@ -1644,11 +1662,67 @@ app.get('/api/jobs/:id', authenticateToken, async (req: AuthenticatedRequest, re
   }
 });
 
+function loadCachedAuditAccuracyFromDisk(): import('./src/types').ProjectWideAccuracyResult | null {
+  try {
+    const auditPath = path.resolve(process.cwd(), 'audit-output', 'audit.json');
+    if (!fs.existsSync(auditPath)) return null;
+    const stat = fs.statSync(auditPath);
+    if (Date.now() - stat.mtimeMs > 24 * 60 * 60 * 1000) return null;
+    const parsed = JSON.parse(fs.readFileSync(auditPath, 'utf-8'));
+    if (!parsed || parsed.available !== true || typeof parsed.priceAccuracy !== 'number') {
+      return null;
+    }
+    return {
+      available: true,
+      dataSource: parsed.dataSource === 'live' ? 'live' : 'synthetic',
+      currency: parsed.currency,
+      priceAccuracyPct: parsed.priceAccuracy,
+      naivePriceAccuracyPct: parsed.naivePriceAccuracy,
+      maeSkillVsNaive: parsed.maeSkillVsNaive ?? null,
+      rmseSkillVsNaive: parsed.rmseSkillVsNaive ?? null,
+      beatNaiveCount: parsed.beatNaiveCount,
+      beatNaiveLabel: parsed.beatNaiveLabel,
+      mape: parsed.mape ?? Number((100 - parsed.priceAccuracy).toFixed(2)),
+      naiveMape: parsed.naiveMape,
+      mae: parsed.mae ?? null,
+      rmse: parsed.rmse ?? null,
+      directionalAccuracyPct:
+        parsed.directionalAccuracy ??
+        parsed.summaryStats?.directionalAccuracy?.mean ??
+        parsed.directionalStats?.pooledDirectionalAccuracyPct ??
+        null,
+      conformalCoveragePct:
+        parsed.conformalCoverage ??
+        parsed.summaryStats?.conformalCoverage?.mean ??
+        0,
+      evaluatedAssetsCount: parsed.evaluatedAssetsCount ?? 0,
+      benchmark: parsed.modelName || 'AlphaQuant Audited Ensemble',
+      evaluatedAt: parsed.evaluatedAt || stat.mtime.toISOString(),
+      summaryStats: parsed.summaryStats
+    };
+  } catch {
+    return null;
+  }
+}
+
 // Dynamic Project-Wide Price Accuracy Metric (100% - MAPE across catalog assets)
 app.get('/api/metrics/accuracy', async (_req: Request, res: Response) => {
   try {
-    const tickers = TICKER_CATALOG.map(t => t.ticker);
-    const result = await computeProjectWideAccuracy(fetchHistoryWithSource, tickers);
+    if (!options.fetchHistoryWithSource) {
+      const diskAudit = loadCachedAuditAccuracyFromDisk();
+      if (diskAudit) {
+        return res.json(diskAudit);
+      }
+    }
+    const tickers = options.fetchHistoryWithSource
+      ? TICKER_CATALOG.map(t => t.ticker)
+      : TICKER_CATALOG.slice(0, 10).map(t => t.ticker);
+    // Avoid stalling dashboard loads or starving live Twelve Data quotes behind 62-ticker RPM pacing
+    const metricsFetcher =
+      !options.fetchHistoryWithSource && getMarketDataProvider().name === 'twelvedata'
+        ? yahooMetricsFetcher
+        : fetchHistoryWithSource;
+    const result = await computeProjectWideAccuracy(metricsFetcher, tickers);
     if (result.available === false) {
       return res.status(503).json({
         available: false,
@@ -2758,17 +2832,10 @@ export async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[AlphaQuant AI] Full-Stack Server running at http://0.0.0.0:${PORT}`);
-    // Non-blocking background warmup so cold aggregate/accuracy endpoints don't exceed proxy timeouts
+    // Lightweight non-blocking quote cache warmup (never saturates event loop or Twelve Data RPM on boot)
     const warmupTimer = setTimeout(() => {
-      const tickers = TICKER_CATALOG.map(t => t.ticker);
-      computeProjectWideAccuracy(getHistoricalDataWithSource, tickers)
-        .then(async () =>
-          runAggregateModelEvaluation(getHistoricalDataWithSource, TICKER_CATALOG, {
-            sentimentByTicker: await buildSentimentMapFromDb()
-          })
-        )
-        .catch(() => {});
-    }, 1500);
+      getStockQuote('RELIANCE.NS').catch(() => {});
+    }, 500);
     warmupTimer.unref();
   });
 }

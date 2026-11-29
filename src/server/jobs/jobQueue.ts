@@ -133,7 +133,7 @@ async function defaultRefitHandler(payload: Record<string, unknown>, ctx: JobExe
         ? [payload.ticker.trim().toUpperCase()]
         : ['RELIANCE.NS', 'TCS.NS', 'AAPL', 'NVDA', 'MSFT'];
 
-  const results: Array<{ ticker: string; available: boolean; directionalAccuracy?: number; reason?: string }> = [];
+  const results: Array<{ ticker: string; available: boolean; directionalAccuracy?: number | null; reason?: string }> = [];
   let done = 0;
 
   for (const ticker of targets) {

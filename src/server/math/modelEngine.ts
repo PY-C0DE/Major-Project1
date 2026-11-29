@@ -154,6 +154,7 @@ export interface EnsembleModel {
   horizonDays: number;
   analogVectors: number[][];
   analogTargets: number[];
+  analogNorms?: Float64Array;
 }
 
 export interface FeatureVolumeCache {
@@ -488,7 +489,7 @@ function buildRidgeNormalEquations(
   const medAbs = absY[Math.floor(n * 0.5)] || 0.8;
   const huberCap = Math.max(1.2, medAbs * 2.2);
 
-  const weights: number[] = new Array(n);
+  const weights = new Float64Array(n);
   for (let r = 0; r < n; r++) {
     const recency = Math.pow(decayFactor, n - 1 - r);
     const ay = Math.abs(y[r]);
@@ -496,12 +497,27 @@ function buildRidgeNormalEquations(
     weights[r] = recency * huberW;
   }
 
+  const cols: Float64Array[] = new Array(k);
+  for (let j = 0; j < k; j++) {
+    const col = new Float64Array(n);
+    for (let r = 0; r < n; r++) {
+      col[r] = X[r][j];
+    }
+    cols[j] = col;
+  }
+
+  const wCol = new Float64Array(n);
   const baseA: number[][] = Array.from({ length: k }, () => new Array(k).fill(0));
   for (let i = 0; i < k; i++) {
+    const ci = cols[i];
+    for (let r = 0; r < n; r++) {
+      wCol[r] = weights[r] * ci[r];
+    }
     for (let j = i; j < k; j++) {
+      const cj = cols[j];
       let sum = 0;
       for (let r = 0; r < n; r++) {
-        sum += weights[r] * X[r][i] * X[r][j];
+        sum += wCol[r] * cj[r];
       }
       baseA[i][j] = sum;
       baseA[j][i] = sum;
@@ -510,9 +526,10 @@ function buildRidgeNormalEquations(
 
   const b: number[] = new Array(k).fill(0);
   for (let i = 0; i < k; i++) {
+    const ci = cols[i];
     let sum = 0;
     for (let r = 0; r < n; r++) {
-      sum += weights[r] * X[r][i] * y[r];
+      sum += weights[r] * ci[r] * y[r];
     }
     b[i] = sum;
   }
@@ -591,9 +608,11 @@ export function fitBoostingTrees(
   if (n < 18) return [];
   const k = Z[0].length;
   const trees: Depth2Tree[] = [];
-  const currResiduals = [...residuals];
+  const currResiduals = Float64Array.from(residuals);
 
-  const absRes = residuals.map((r) => Math.abs(r)).sort((a, b) => a - b);
+  const absRes = new Float64Array(n);
+  for (let r = 0; r < n; r++) absRes[r] = Math.abs(residuals[r]);
+  absRes.sort();
   const mad = absRes[Math.floor(n * 0.5)] || 0.7;
   const delta = Math.max(0.5, mad * 1.4);
 
@@ -607,19 +626,25 @@ export function fitBoostingTrees(
     }
   }
 
+  const cols = new Array<Float64Array | undefined>(k);
+  const sortBuf = new Float64Array(n);
   const rootThresholdsByFeature = new Map<number, [number, number, number]>();
   for (const fIdx of candidateFeatures) {
     if (fIdx >= k) continue;
-    const vals = new Array<number>(n);
-    for (let r = 0; r < n; r++) vals[r] = Z[r][fIdx];
-    vals.sort((a, b) => a - b);
+    const col = new Float64Array(n);
+    for (let r = 0; r < n; r++) col[r] = Z[r][fIdx];
+    cols[fIdx] = col;
+    sortBuf.set(col);
+    sortBuf.sort();
     rootThresholdsByFeature.set(fIdx, [
-      vals[Math.floor(n * 0.25)] ?? -0.5,
-      vals[Math.floor(n * 0.50)] ?? 0,
-      vals[Math.floor(n * 0.75)] ?? 0.5
+      sortBuf[Math.floor(n * 0.25)] ?? -0.5,
+      sortBuf[Math.floor(n * 0.50)] ?? 0,
+      sortBuf[Math.floor(n * 0.75)] ?? 0.5
     ]);
   }
-  const grads = new Array<number>(n);
+  const grads = new Float64Array(n);
+  const leftIndices = new Int32Array(n);
+  const rightIndices = new Int32Array(n);
 
   for (let t = 0; t < numTrees; t++) {
     for (let r = 0; r < n; r++) {
@@ -632,18 +657,21 @@ export function fitBoostingTrees(
 
     for (const fIdx of candidateFeatures) {
       const thresholds = rootThresholdsByFeature.get(fIdx);
-      if (!thresholds) continue;
+      const col = cols[fIdx];
+      if (!thresholds || !col) continue;
 
       for (const th of thresholds) {
-        let leftSum = 0, leftCount = 0;
-        let rightSum = 0, rightCount = 0;
+        let leftSum = 0, leftResSum = 0, leftCount = 0;
+        let rightSum = 0, rightResSum = 0, rightCount = 0;
 
         for (let r = 0; r < n; r++) {
-          if (Z[r][fIdx] <= th) {
+          if (col[r] <= th) {
             leftSum += grads[r];
+            leftResSum += currResiduals[r];
             leftCount++;
           } else {
             rightSum += grads[r];
+            rightResSum += currResiduals[r];
             rightCount++;
           }
         }
@@ -652,26 +680,25 @@ export function fitBoostingTrees(
         const leftMean = leftSum / (leftCount + leafReg);
         const rightMean = rightSum / (rightCount + leafReg);
 
-        let loss = 0;
-        for (let r = 0; r < n; r++) {
-          const pred = Z[r][fIdx] <= th ? leftMean : rightMean;
-          const d = currResiduals[r] - pred;
-          loss += d * d;
-        }
+        const relLoss =
+          leftCount * leftMean * leftMean - 2 * leftMean * leftResSum +
+          rightCount * rightMean * rightMean - 2 * rightMean * rightResSum;
 
-        if (loss < bestRootLoss) {
-          bestRootLoss = loss;
+        if (relLoss < bestRootLoss) {
+          bestRootLoss = relLoss;
           bestRootFeature = fIdx;
           bestRootThreshold = th;
         }
       }
     }
 
-    const leftIndices: number[] = [];
-    const rightIndices: number[] = [];
+    const bestRootCol = cols[bestRootFeature];
+    let leftLen = 0;
+    let rightLen = 0;
     for (let r = 0; r < n; r++) {
-      if (Z[r][bestRootFeature] <= bestRootThreshold) leftIndices.push(r);
-      else rightIndices.push(r);
+      const v = bestRootCol ? bestRootCol[r] : Z[r][bestRootFeature];
+      if (v <= bestRootThreshold) leftIndices[leftLen++] = r;
+      else rightIndices[rightLen++] = r;
     }
 
     // Left child
@@ -679,21 +706,30 @@ export function fitBoostingTrees(
     let bestLeftThreshold = 0;
     let leftLL = 0;
     let leftLR = 0;
-    if (leftIndices.length >= minLeafCount * 2) {
+    if (leftLen >= minLeafCount * 2) {
       let bestLeftSubLoss = Infinity;
+      const valSlice = sortBuf.subarray(0, leftLen);
       for (const fIdx of candidateFeatures) {
         if (fIdx === bestRootFeature || fIdx >= k) continue;
-        const vals = leftIndices.map((idx) => Z[idx][fIdx]).sort((a, b) => a - b);
-        const th = vals[Math.floor(vals.length * 0.5)] ?? 0;
+        const col = cols[fIdx];
+        if (!col) continue;
+        for (let p = 0; p < leftLen; p++) {
+          valSlice[p] = col[leftIndices[p]];
+        }
+        valSlice.sort();
+        const th = valSlice[Math.floor(leftLen * 0.5)] ?? 0;
 
-        let llSum = 0, llCount = 0;
-        let lrSum = 0, lrCount = 0;
-        for (const idx of leftIndices) {
-          if (Z[idx][fIdx] <= th) {
+        let llSum = 0, llResSum = 0, llCount = 0;
+        let lrSum = 0, lrResSum = 0, lrCount = 0;
+        for (let p = 0; p < leftLen; p++) {
+          const idx = leftIndices[p];
+          if (col[idx] <= th) {
             llSum += grads[idx];
+            llResSum += currResiduals[idx];
             llCount++;
           } else {
             lrSum += grads[idx];
+            lrResSum += currResiduals[idx];
             lrCount++;
           }
         }
@@ -701,14 +737,11 @@ export function fitBoostingTrees(
 
         const m1 = llSum / (llCount + leafReg);
         const m2 = lrSum / (lrCount + leafReg);
-        let subLoss = 0;
-        for (const idx of leftIndices) {
-          const pred = Z[idx][fIdx] <= th ? m1 : m2;
-          const d = currResiduals[idx] - pred;
-          subLoss += d * d;
-        }
-        if (subLoss < bestLeftSubLoss) {
-          bestLeftSubLoss = subLoss;
+        const subRelLoss =
+          llCount * m1 * m1 - 2 * m1 * llResSum +
+          lrCount * m2 * m2 - 2 * m2 * lrResSum;
+        if (subRelLoss < bestLeftSubLoss) {
+          bestLeftSubLoss = subRelLoss;
           bestLeftFeature = fIdx;
           bestLeftThreshold = th;
           leftLL = m1;
@@ -717,8 +750,8 @@ export function fitBoostingTrees(
       }
     } else {
       let sum = 0;
-      for (const idx of leftIndices) sum += grads[idx];
-      leftLL = leftIndices.length > 0 ? sum / (leftIndices.length + leafReg) : 0;
+      for (let p = 0; p < leftLen; p++) sum += grads[leftIndices[p]];
+      leftLL = leftLen > 0 ? sum / (leftLen + leafReg) : 0;
       leftLR = leftLL;
     }
 
@@ -727,21 +760,30 @@ export function fitBoostingTrees(
     let bestRightThreshold = 0;
     let rightRL = 0;
     let rightRR = 0;
-    if (rightIndices.length >= minLeafCount * 2) {
+    if (rightLen >= minLeafCount * 2) {
       let bestRightSubLoss = Infinity;
+      const valSlice = sortBuf.subarray(0, rightLen);
       for (const fIdx of candidateFeatures) {
         if (fIdx === bestRootFeature || fIdx >= k) continue;
-        const vals = rightIndices.map((idx) => Z[idx][fIdx]).sort((a, b) => a - b);
-        const th = vals[Math.floor(vals.length * 0.5)] ?? 0;
+        const col = cols[fIdx];
+        if (!col) continue;
+        for (let p = 0; p < rightLen; p++) {
+          valSlice[p] = col[rightIndices[p]];
+        }
+        valSlice.sort();
+        const th = valSlice[Math.floor(rightLen * 0.5)] ?? 0;
 
-        let rlSum = 0, rlCount = 0;
-        let rrSum = 0, rrCount = 0;
-        for (const idx of rightIndices) {
-          if (Z[idx][fIdx] <= th) {
+        let rlSum = 0, rlResSum = 0, rlCount = 0;
+        let rrSum = 0, rrResSum = 0, rrCount = 0;
+        for (let p = 0; p < rightLen; p++) {
+          const idx = rightIndices[p];
+          if (col[idx] <= th) {
             rlSum += grads[idx];
+            rlResSum += currResiduals[idx];
             rlCount++;
           } else {
             rrSum += grads[idx];
+            rrResSum += currResiduals[idx];
             rrCount++;
           }
         }
@@ -749,14 +791,11 @@ export function fitBoostingTrees(
 
         const m1 = rlSum / (rlCount + leafReg);
         const m2 = rrSum / (rrCount + leafReg);
-        let subLoss = 0;
-        for (const idx of rightIndices) {
-          const pred = Z[idx][fIdx] <= th ? m1 : m2;
-          const d = currResiduals[idx] - pred;
-          subLoss += d * d;
-        }
-        if (subLoss < bestRightSubLoss) {
-          bestRightSubLoss = subLoss;
+        const subRelLoss =
+          rlCount * m1 * m1 - 2 * m1 * rlResSum +
+          rrCount * m2 * m2 - 2 * m2 * rrResSum;
+        if (subRelLoss < bestRightSubLoss) {
+          bestRightSubLoss = subRelLoss;
           bestRightFeature = fIdx;
           bestRightThreshold = th;
           rightRL = m1;
@@ -765,8 +804,8 @@ export function fitBoostingTrees(
       }
     } else {
       let sum = 0;
-      for (const idx of rightIndices) sum += grads[idx];
-      rightRL = rightIndices.length > 0 ? sum / (rightIndices.length + leafReg) : 0;
+      for (let p = 0; p < rightLen; p++) sum += grads[rightIndices[p]];
+      rightRL = rightLen > 0 ? sum / (rightLen + leafReg) : 0;
       rightRR = rightRL;
     }
 
@@ -877,11 +916,23 @@ function predictKalmanRegimeNorm(rawFeatures: number[]): number {
 /**
  * Expert 4: Cosine-Similarity KNN Pattern Analog Forecaster in Standardized Feature Space.
  */
+function computeAnalogVectorNorms(vectors: number[][]): Float64Array {
+  const norms = new Float64Array(vectors.length);
+  for (let idx = 0; idx < vectors.length; idx++) {
+    const vec = vectors[idx];
+    let vNorm = 0;
+    for (let j = 1; j < vec.length; j++) vNorm += vec[j] * vec[j];
+    norms[idx] = Math.sqrt(vNorm);
+  }
+  return norms;
+}
+
 function predictAnalogKnnNorm(
   zQuery: number[],
   analogVectors: number[][],
   analogTargets: number[],
-  topK = 10
+  topK = 10,
+  precomputedNorms?: Float64Array
 ): number {
   if (analogVectors.length < 15) return 0;
 
@@ -895,16 +946,29 @@ function predictAnalogKnnNorm(
   for (let idx = 0; idx < analogVectors.length; idx++) {
     const vec = analogVectors[idx];
     let dot = 0;
-    let vNorm = 0;
-    for (let j = 1; j < zQuery.length && j < vec.length; j++) {
-      dot += zQuery[j] * vec[j];
-      vNorm += vec[j] * vec[j];
-    }
-    const denom = qNorm * Math.sqrt(vNorm);
-    if (denom > 1e-6) {
-      const sim = dot / denom;
-      if (sim > 0.25) {
-        sims.push({ sim, target: analogTargets[idx] });
+    if (precomputedNorms && vec.length >= zQuery.length) {
+      for (let j = 1; j < zQuery.length; j++) {
+        dot += zQuery[j] * vec[j];
+      }
+      const denom = qNorm * precomputedNorms[idx];
+      if (denom > 1e-6) {
+        const sim = dot / denom;
+        if (sim > 0.25) {
+          sims.push({ sim, target: analogTargets[idx] });
+        }
+      }
+    } else {
+      let vNorm = 0;
+      for (let j = 1; j < zQuery.length && j < vec.length; j++) {
+        dot += zQuery[j] * vec[j];
+        vNorm += vec[j] * vec[j];
+      }
+      const denom = qNorm * Math.sqrt(vNorm);
+      if (denom > 1e-6) {
+        const sim = dot / denom;
+        if (sim > 0.25) {
+          sims.push({ sim, target: analogTargets[idx] });
+        }
       }
     }
   }
@@ -1140,6 +1204,7 @@ export function fitEnsembleModel(
       const subTrees = fitBoostingTrees(fold.subZ, subResiduals, 5);
       const libZ = fold.subZ.slice(0, Math.max(0, fold.subZ.length - 1));
       const libY = fold.subY.slice(0, Math.max(0, fold.subY.length - 1));
+      const libNorms = computeAnalogVectorNorms(libZ);
 
       for (let r = fold.trEnd; r < fold.vaEnd; r++) {
         const zVal = fold.valZ[r - fold.trEnd];
@@ -1147,7 +1212,7 @@ export function fitEnsembleModel(
         let pTree = pRidge;
         for (const tr of subTrees) pTree += evaluateTree(tr, zVal);
         const pKalman = predictKalmanRegimeNorm(rawX[r]);
-        const pKnn = predictAnalogKnnNorm(zVal, libZ, libY);
+        const pKnn = predictAnalogKnnNorm(zVal, libZ, libY, 10, libNorms);
         cvExpertPreds.push([pRidge, pTree, pKalman, pKnn]);
         cvTargets.push(yNorm[r]);
       }
@@ -1191,6 +1256,7 @@ export function fitEnsembleModel(
   const libStart = Math.max(0, fullZ.length - 160);
   const analogVectors = fullZ.slice(libStart);
   const analogTargets = yNorm.slice(libStart);
+  const analogNorms = computeAnalogVectorNorms(analogVectors);
 
   return {
     linearWeights,
@@ -1206,7 +1272,8 @@ export function fitEnsembleModel(
     shrinkageGain,
     horizonDays: h,
     analogVectors,
-    analogTargets
+    analogTargets,
+    analogNorms
   };
 }
 
@@ -1252,7 +1319,7 @@ export function predictEnsembleReturn(
 
   // Expert 4: Cosine-Similarity KNN Analog Forecaster
   const pKnn = model.analogVectors
-    ? predictAnalogKnnNorm(z, model.analogVectors, model.analogTargets)
+    ? predictAnalogKnnNorm(z, model.analogVectors, model.analogTargets, 10, model.analogNorms)
     : 0;
 
   const mw = model.metaWeights || [0.35, 0.25, 0.25, 0.15];
