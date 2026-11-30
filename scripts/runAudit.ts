@@ -11,6 +11,7 @@ import {
   runAggregateModelEvaluation,
   runModelEvaluation,
   buildModelAuditPayload,
+  checkPooledDirectionalSanity,
   DEFAULT_MIN_BREAKDOWN_ASSETS,
   EVALUATION_HISTORY_DAYS,
   UniverseTickerMeta
@@ -371,7 +372,7 @@ async function main() {
   console.log(`Currency Scope    : ${audit.currency ?? 'n/a'}`);
   console.log(`Assets Evaluated  : ${audit.evaluatedAssetsCount} / ${targetCatalog.length} (skipped: ${audit.skippedTickers?.length ?? 0})`);
   console.log(
-    `Flat Days Filter  : totalFlatDaysExcluded=${audit.totalFlatDaysExcluded ?? 0} | lowActivityExcluded=${audit.lowActivityExcludedAssetsCount ?? 0} asset(s) / ${audit.lowActivityExcludedPredictionsCount ?? 0} prediction(s)`
+    `Flat / No-Call Filter: totalFlatDaysExcluded=${audit.totalFlatDaysExcluded ?? 0} | totalNoCallDaysExcluded=${audit.totalNoCallDaysExcluded ?? 0} | lowActivityExcluded=${audit.lowActivityExcludedAssetsCount ?? 0} asset(s) / ${audit.lowActivityExcludedPredictionsCount ?? 0} prediction(s)`
   );
   if (audit.shortTestWindowCount !== undefined) {
     console.log(
@@ -392,6 +393,10 @@ async function main() {
     console.log(`Pooled (indep.)   : DirAcc ${ds.pooledDirectionalAccuracyPct}% vs AlwaysUp ${ds.pooledAlwaysUpAccuracyPct}% | Wilson 95% CI [${ds.wilson95CI[0]}%, ${ds.wilson95CI[1]}%]${binomNote}`);
     console.log(`Date Bootstrap CI : Edge ${ds.directionalEdgeVsAlwaysUpPct}pp | 95% CI [${ds.directionalEdgeVsAlwaysUp95CI?.[0]}, ${ds.directionalEdgeVsAlwaysUp95CI?.[1]}]pp | P(edge > 0) = ${ds.bootstrapProbEdgePositive}`);
     console.log(`Per-Asset Sign    : ${ds.signTestWins} wins, ${ds.signTestLosses} losses, ${ds.signTestTies} ties | two-sided p = ${ds.signTestPValue}`);
+    const sanityWarning = checkPooledDirectionalSanity(ds.pooledDirectionalAccuracyPct, scopeLabel);
+    if (sanityWarning) {
+      console.warn(sanityWarning);
+    }
   }
   if (audit.regionBreakdowns && Object.keys(audit.regionBreakdowns).length > 0) {
     console.log('\nRegion Breakdowns:');

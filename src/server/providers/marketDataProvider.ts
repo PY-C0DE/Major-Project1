@@ -1146,38 +1146,47 @@ export const TWELVE_DATA_EXCHANGE_BY_MIC: Record<string, string> = {
   XBOM: 'BSE',
   XLON: 'LSE',
   XETR: 'XETR',
-  XPAR: 'EPA',
-  XAMS: 'AMS',
-  XBRU: 'EBR',
+  XPAR: 'Euronext',
+  XAMS: 'Euronext',
+  XBRU: 'Euronext',
   XSWX: 'SIX',
-  XTKS: 'TSE',
+  XTKS: 'JPX',
   XHKG: 'HKEX',
   XKRX: 'KRX',
-  XKOS: 'KOSDAQ',
+  XKOS: 'KRX',
   XTAI: 'TWSE',
   XTSE: 'TSX',
   XASX: 'ASX',
   XSES: 'SGX',
-  BVMF: 'BVMF',
+  BVMF: 'Bovespa',
   XMAD: 'BME',
-  XMIL: 'MIL',
+  XMIL: 'MTA',
   XSHG: 'SSE',
   XSHE: 'SZSE',
   XCSE: 'OMXC',
   XSTO: 'OMX',
   XHEL: 'OMXH',
-  XOSL: 'OSL',
+  XOSL: 'OSE',
   XJSE: 'JSE',
   XMEX: 'BMV',
   XIDX: 'IDX',
   XWAR: 'GPW',
-  XLIS: 'BVL',
+  XLIS: 'Euronext',
   XDUB: 'ISE',
-  XWBO: 'VIE',
+  XWBO: 'VSE',
   XIST: 'BIST',
   XNZE: 'NZX',
-  XKLS: 'BURSA',
+  XKLS: 'MYX',
   XBKK: 'SET'
+};
+
+/**
+ * Maps canonical MIC codes whose Twelve Data `mic_code` differs from ticker_master MIC
+ * (e.g. XTKS -> XJPX on JPX, XKOS -> XKRX on KRX).
+ */
+export const TWELVE_DATA_MIC_CODE_BY_MIC: Record<string, string> = {
+  XTKS: 'XJPX',
+  XKOS: 'XKRX'
 };
 
 const YAHOO_EXCHANGE_SUFFIX_RE =
@@ -1186,6 +1195,7 @@ const YAHOO_EXCHANGE_SUFFIX_RE =
 export interface TwelveDataQueryParams {
   symbol: string;
   exchange?: string;
+  micCode?: string;
   qualifiedSymbol: string;
   mic: string;
 }
@@ -1195,12 +1205,14 @@ export function mapTickerToTwelveDataParams(ticker: string, exchangeHint?: strin
   const micInfo = resolveExchangeMicInfo(upper, exchangeHint);
   const mic = micInfo.mic;
   const tdExchange = TWELVE_DATA_EXCHANGE_BY_MIC[mic];
-  const baseSymbol = upper.replace(YAHOO_EXCHANGE_SUFFIX_RE, '');
+  // Twelve Data uses dots rather than hyphens for share classes & foreign boards
+  // (e.g. BRK-B -> BRK.B, NOVO-B.CO -> NOVO.B, VOLV-B.ST -> VOLV.B, ADVANC-R.BK -> ADVANC.R)
+  const baseSymbol = upper.replace(YAHOO_EXCHANGE_SUFFIX_RE, '').replace(/-/g, '.');
 
   if (tdExchange === undefined) {
     return {
-      symbol: upper,
-      qualifiedSymbol: upper,
+      symbol: upper.replace(/-/g, '.'),
+      qualifiedSymbol: upper.replace(/-/g, '.'),
       mic
     };
   }
@@ -1211,9 +1223,11 @@ export function mapTickerToTwelveDataParams(ticker: string, exchangeHint?: strin
       mic
     };
   }
+  const tdMicCode = TWELVE_DATA_MIC_CODE_BY_MIC[mic] || mic;
   return {
     symbol: baseSymbol,
     exchange: tdExchange,
+    micCode: tdMicCode,
     qualifiedSymbol: `${baseSymbol}:${tdExchange}`,
     mic
   };
@@ -1336,7 +1350,8 @@ export class TwelveDataMarketDataProvider implements MarketDataProvider {
         const tdParams = this.toTwelveDataParams(upper, metaOverride?.exchange);
         const symLabel = tdParams.qualifiedSymbol;
         const exchangeParam = tdParams.exchange ? `&exchange=${encodeURIComponent(tdParams.exchange)}` : '';
-        const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(tdParams.symbol)}${exchangeParam}&interval=1day&outputsize=${Math.min(5000, Math.max(30, days))}&apikey=${encodeURIComponent(this.apiKey)}`;
+        const micParam = tdParams.micCode ? `&mic_code=${encodeURIComponent(tdParams.micCode)}` : '';
+        const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(tdParams.symbol)}${exchangeParam}${micParam}&interval=1day&outputsize=${Math.min(5000, Math.max(30, days))}&apikey=${encodeURIComponent(this.apiKey)}`;
         const fetchedAt = new Date().toISOString();
 
         try {
@@ -1439,7 +1454,8 @@ export class TwelveDataMarketDataProvider implements MarketDataProvider {
         const tdParams = this.toTwelveDataParams(upper, metaOverride?.exchange);
         const symLabel = tdParams.qualifiedSymbol;
         const exchangeParam = tdParams.exchange ? `&exchange=${encodeURIComponent(tdParams.exchange)}` : '';
-        const url = `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(tdParams.symbol)}${exchangeParam}&apikey=${encodeURIComponent(this.apiKey)}`;
+        const micParam = tdParams.micCode ? `&mic_code=${encodeURIComponent(tdParams.micCode)}` : '';
+        const url = `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(tdParams.symbol)}${exchangeParam}${micParam}&apikey=${encodeURIComponent(this.apiKey)}`;
         const fetchedAt = new Date().toISOString();
 
         try {

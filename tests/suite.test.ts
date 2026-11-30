@@ -19,7 +19,11 @@ import {
   computeTwoSidedSignTestPValue,
   computeBreakdownStatsForEvaluations,
   buildModelAuditPayload,
-  isModelEvaluationAvailable
+  isModelEvaluationAvailable,
+  checkPooledDirectionalSanity,
+  DIRECTIONAL_SANITY_MIN_PCT,
+  DIRECTIONAL_SANITY_MAX_PCT,
+  evaluateSentimentAblationOnSeries
 } from '../src/server/math/evaluation';
 import {
   runConformalPrediction,
@@ -58,7 +62,7 @@ import {
   subscribeAlertTemplates
 } from '../src/utils/alertTemplates';
 import { createAlertSchema, profileUpdateSchema } from '../src/server/middleware/validation';
-import { AlertRule, DailyHitRecord, HistoricalBar, PortfolioHolding, isConformalPredictionAvailable } from '../src/types';
+import { AlertRule, DailyHitRecord, DailySentimentRecord, HistoricalBar, PortfolioHolding, isConformalPredictionAvailable } from '../src/types';
 
 const TEST_JWT_SECRET = 'test-jwt-secret-key-at-least-32-characters-long';
 
@@ -897,6 +901,295 @@ describe('Statistical Power, 2-Year Evaluation Window, Wilson CI, Binomial Test 
     assert.match(csv, /lowActivityAssetsExcluded=1/);
     assert.match(csv, /,true,/);
     clearEvaluationCaches();
+  });
+
+  it('treats predDiff === 0 as a no-call for every method (model, Always-Up, Persistence, SMA, OLS, conformal, bootstrap, sign test, and aggregate ablation)', () => {
+    function buildEquilibriumComputedBar(date: string, prevClose: number, close: number): ReturnType<typeof computeAllIndicators>[number] {
+      const isBalanced = close === prevClose;
+      return {
+        date,
+        open: prevClose,
+        high: isBalanced ? close + 1 : Math.max(prevClose, close) + 0.5,
+        low: isBalanced ? close - 1 : Math.min(prevClose, close) - 0.5,
+        close,
+        volume: 1_000_000,
+        sma20: close,
+        sma50: close,
+        ema12: close,
+        ema26: close,
+        rsi14: 50,
+        macd: 0,
+        macdSignal: 0,
+        macdHist: 0,
+        bbUpper: close + 2,
+        bbMiddle: close,
+        bbLower: close - 2,
+        atr14: 1,
+        volatility20: 0.16,
+        returns: prevClose > 0 ? (close - prevClose) / prevClose : 0
+      };
+    }
+
+    // Generate weekday ISO dates
+    const makeDates = (count: number, startYear = 2025): string[] => {
+      const startMs = Date.UTC(startYear, 0, 2);
+      const dates: string[] = [];
+      let offset = 0;
+      while (dates.length < count) {
+        const d = new Date(startMs + offset * 86_400_000);
+        offset++;
+        if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6) {
+          dates.push(d.toISOString().split('T')[0]);
+        }
+      }
+      return dates;
+    };
+
+    // Case A: First 135 training bars sit in exact zero-signal equilibrium at 100.
+    // Bar 135 jumps to 105 (so actualDiff = +5 !== 0, while model predDiff = 0, smaDiff = 0, linDiff = 0).
+    // Bars 136..179 remain flat at 105 (actualDiff = 0).
+    // Every non-flat test bar has predDiff === 0 -> all methods must return null / undefined directional accuracy.
+    const dates = makeDates(180);
+    const allNoCallBars = dates.map((dt, idx) =>
+      buildEquilibriumComputedBar(dt, idx < 135 ? 100 : idx === 135 ? 100 : 105, idx < 135 ? 100 : 105)
+    );
+    const noCallEval = runModelEvaluation(allNoCallBars, 'NOCALL.NS', 'live');
+    assert.equal(noCallEval.totalBacktestSamples, 45);
+    assert.equal(noCallEval.noCallDaysExcluded, 1);
+    assert.equal(noCallEval.flatDaysExcluded, 44);
+    assert.equal(noCallEval.directionalEligibleDays, 0);
+    assert.equal(noCallEval.directionalAccuracy, null);
+    assert.equal(noCallEval.alwaysUpAccuracy, null);
+    assert.equal(noCallEval.directionalStats, undefined);
+    for (const row of noCallEval.comparison) {
+      assert.equal(row.directionalAccuracy, null, `${row.model} must report null when all non-flat days are no-call`);
+    }
+
+    const noCallConf = runConformalPrediction(allNoCallBars, 'NOCALL.NS', 1);
+    if (isConformalPredictionAvailable(noCallConf)) {
+      assert.equal(noCallConf.directionalAccuracy, undefined);
+    }
+
+    // Case B: Bar 135 is an upward move (+5) with predDiff === 0 (no-call); bars 136..179 step strictly downward (-1/day).
+    // If Always-Up or Persistence did NOT exclude bar 135, Always-Up would score 1/45 (2.2%) instead of 0/44 (0%).
+    const mixedBars = dates.map((dt, idx) => {
+      if (idx < 135) return buildEquilibriumComputedBar(dt, 100, 100);
+      if (idx === 135) return buildEquilibriumComputedBar(dt, 100, 105);
+      const prev = 105 - (idx - 136);
+      return buildEquilibriumComputedBar(dt, prev, prev - 1);
+    });
+    const mixedEval = runModelEvaluation(mixedBars, 'MIX_NOCALL.NS', 'live');
+    assert.equal(mixedEval.totalBacktestSamples, 45);
+    assert.equal(mixedEval.noCallDaysExcluded, 1);
+    assert.equal(mixedEval.flatDaysExcluded, 0);
+    assert.equal(mixedEval.directionalEligibleDays, 44);
+    assert.equal(mixedEval.directionalStats?.totalTestPredictions, 44);
+    assert.equal(mixedEval.directionalStats?.noCallDaysExcluded, 1);
+    assert.equal(mixedEval.alwaysUpAccuracy, 0, 'Always-Up must exclude the bar-135 upward no-call day and score 0/44');
+    const persistMixed = mixedEval.comparison.find((c) => c.model.startsWith('Persistence'));
+    assert.ok(persistMixed);
+    assert.equal(persistMixed.directionalAccuracy, 97.7, 'Persistence excludes bar 135 and has 1 miss on bar 136 out of 44 eligible days (43/44 = 97.7%)');
+
+    // Case C: Aggregate / paired ablation evaluator excludes predDiff === 0 identically
+    // With 200 bars, testSize = 45 -> testStartIndex = 155.
+    const dates200 = makeDates(200);
+    const ablationBars = dates200.map((dt, idx) => {
+      if (idx < 155) return buildEquilibriumComputedBar(dt, 100, 100);
+      if (idx === 155) return buildEquilibriumComputedBar(dt, 100, 105);
+      const prev = 105 - (idx - 156) * 0.5;
+      return buildEquilibriumComputedBar(dt, prev, prev - 0.5);
+    });
+    const ablationSentiment: DailySentimentRecord[] = dates200.slice(152).map((dt) => ({
+      date: dt,
+      ticker: 'NOCALL_ABL',
+      articleCount: 2,
+      credibilityWeightedNetScore: 0,
+      sentimentSource: 'finbert',
+      updatedAt: `${dt}T21:00:00.000Z`
+    }));
+    const ablRes = evaluateSentimentAblationOnSeries(
+      [{ ticker: 'NOCALL_ABL', bars: ablationBars, sentimentRecords: ablationSentiment }],
+      { minMatchedSamples: 30, minMatchedDates: 10, resamples: 200 }
+    );
+    assert.equal(ablRes.available, true);
+    assert.ok(ablRes.available && ablRes.priceOnly);
+    const priceOnly = ablRes.priceOnly;
+    assert.equal(priceOnly.noCallDaysExcluded, 1);
+    assert.equal(
+      (priceOnly.directionalEligibleSamples ?? 0) +
+        (priceOnly.noCallDaysExcluded ?? 0) +
+        (priceOnly.flatDaysExcluded ?? 0),
+      priceOnly.samples
+    );
+    assert.equal(priceOnly.alwaysUpAccuracy, 0, 'Ablation Always-Up must also exclude the upward no-call bar');
+  });
+
+  it('scores direction identically from unrounded forecasts even when 2-decimal rounding snaps predicted price to prior close', () => {
+    // Construct a realistic 200-bar series with prices ~0.95..1.05 quoted at 0.01 increments (like KMR.IR)
+    // plus an identical 1000x scaled version (~950..1050) where .toFixed(2) cannot collapse the forecast to prevClose.
+    const startMs = Date.UTC(2025, 0, 2);
+    const lowBars: HistoricalBar[] = [];
+    let dayOffset = 0;
+    let price = 1.00;
+    for (let i = 0; i < 200; i++) {
+      let d = new Date(startMs + dayOffset * 86_400_000);
+      dayOffset++;
+      while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+        d = new Date(startMs + dayOffset * 86_400_000);
+        dayOffset++;
+      }
+      // Alternating/trending step of at least 0.01 so actualDiff !== 0 while predicted return ~0.1-0.4% < 0.005 EUR
+      const step = i % 3 === 0 ? 0.02 : i % 3 === 1 ? -0.01 : 0.01;
+      if (i > 0) price = Number((price + step).toFixed(2));
+      lowBars.push({
+        date: d.toISOString().split('T')[0],
+        open: price,
+        high: Number((price + 0.01).toFixed(2)),
+        low: Number((price - 0.01).toFixed(2)),
+        close: price,
+        volume: 500_000
+      });
+    }
+
+    const lowComputed = computeAllIndicators(lowBars);
+    const lowEval = runModelEvaluation(lowComputed, 'KMR.IR', 'live');
+
+    // Verify .toFixed(2) actually collapsed many displayed predictions right onto prevClose
+    const n = lowComputed.length;
+    const testSize = Math.min(45, Math.floor(n * 0.3));
+    const testStart = n - testSize;
+    let roundedEqualToPrevCount = 0;
+    for (let k = 0; k < lowEval.backtestSeries.length; k++) {
+      const prevClose = lowComputed[testStart + k - 1].close;
+      if (lowEval.backtestSeries[k].predicted === prevClose) {
+        roundedEqualToPrevCount++;
+      }
+    }
+    assert.ok(
+      roundedEqualToPrevCount >= 20,
+      `Expected >=20 test days where rounded .toFixed(2) predicted === prevClose on low-price series, got ${roundedEqualToPrevCount}`
+    );
+
+    // Despite rounded predicted === prevClose, unrounded predDiff scores every eligible day instead of collapsing to no-calls or ~1%
+    assert.equal(lowEval.noCallDaysExcluded, 0);
+    assert.equal(lowEval.directionalEligibleDays, lowEval.totalBacktestSamples);
+    assert.ok(lowEval.directionalAccuracy !== null && lowEval.directionalAccuracy > 30);
+
+    // Direct invariance test: check a raw close stream with identical unrounded forecast returns at 1x vs 1000x scale
+    const highComputed = computeAllIndicators(
+      lowBars.map((b) => ({
+        ...b,
+        open: b.open * 1000,
+        high: b.high * 1000,
+        low: b.low * 1000,
+        close: b.close * 1000
+      }))
+    );
+    // Align rounded technical indicators only so both scales share exact indicator values while differing by 1000x price level
+    const parityLowComputed = highComputed.map((b) => ({
+      ...b,
+      open: b.open / 1000,
+      high: b.high / 1000,
+      low: b.low / 1000,
+      close: b.close / 1000,
+      sma20: b.sma20 !== undefined ? b.sma20 / 1000 : undefined,
+      sma50: b.sma50 !== undefined ? b.sma50 / 1000 : undefined,
+      sma200: b.sma200 !== undefined ? b.sma200 / 1000 : undefined,
+      ema12: b.ema12 !== undefined ? b.ema12 / 1000 : undefined,
+      ema26: b.ema26 !== undefined ? b.ema26 / 1000 : undefined,
+      macd: b.macd !== undefined ? b.macd / 1000 : undefined,
+      macdSignal: b.macdSignal !== undefined ? b.macdSignal / 1000 : undefined,
+      macdHist: b.macdHist !== undefined ? b.macdHist / 1000 : undefined,
+      bbUpper: b.bbUpper !== undefined ? b.bbUpper / 1000 : undefined,
+      bbMiddle: b.bbMiddle !== undefined ? b.bbMiddle / 1000 : undefined,
+      bbLower: b.bbLower !== undefined ? b.bbLower / 1000 : undefined,
+      atr14: b.atr14 !== undefined ? b.atr14 / 1000 : undefined
+    }));
+    const parityLowEval = runModelEvaluation(parityLowComputed, 'KMR.IR', 'live');
+    const parityHighEval = runModelEvaluation(highComputed, 'HIGH.US', 'live');
+
+    assert.equal(parityLowEval.directionalAccuracy, parityHighEval.directionalAccuracy);
+    assert.equal(parityLowEval.alwaysUpAccuracy, parityHighEval.alwaysUpAccuracy);
+    assert.equal(parityLowEval.noCallDaysExcluded, parityHighEval.noCallDaysExcluded);
+    assert.equal(
+      parityLowEval.directionalStats?.pooledDirectionalAccuracyPct,
+      parityHighEval.directionalStats?.pooledDirectionalAccuracyPct
+    );
+  });
+
+  it('produces directional accuracy within sampling error of 50% on pure random-walk series and warns when pooled accuracy leaves [45%, 55%]', async () => {
+    // Deterministic Mulberry32 PRNG zero-drift geometric random walk across 6 seeded assets (~156 OOS predictions each = ~936 predictions)
+    function mulberry32(seed: number): () => number {
+      let a = seed >>> 0;
+      return () => {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function buildRandomWalkBars(seed: number, length = 520) {
+      const rand = mulberry32(seed);
+      const bars: HistoricalBar[] = [];
+      let close = 100;
+      const startMs = Date.UTC(2024, 0, 2);
+      let dayOffset = 0;
+      for (let i = 0; i < length; i++) {
+        let d = new Date(startMs + dayOffset * 86_400_000);
+        dayOffset++;
+        while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+          d = new Date(startMs + dayOffset * 86_400_000);
+          dayOffset++;
+        }
+        // Symmetric binary / continuous zero-mean step avoiding flat closes
+        const sign = rand() < 0.5 ? -1 : 1;
+        const mag = 0.004 + rand() * 0.012;
+        if (i > 0) {
+          close = close * (1 + sign * mag);
+        }
+        bars.push({
+          date: d.toISOString().split('T')[0],
+          open: close,
+          high: close * 1.005,
+          low: close * 0.995,
+          close,
+          volume: 1_000_000 + Math.floor(rand() * 200_000)
+        });
+      }
+      return computeAllIndicators(bars);
+    }
+
+    clearEvaluationCaches();
+    const rwTickers = ['RW1', 'RW2', 'RW3', 'RW4', 'RW5', 'RW6'];
+    const rwSeries = new Map(rwTickers.map((t, idx) => [t, buildRandomWalkBars(10007 + idx * 97)]));
+    const aggRw = await runAggregateModelEvaluation(
+      async (t) => ({ bars: rwSeries.get(t)!, source: 'live' as const }),
+      rwTickers.map((t) => ({ ticker: t, name: t }))
+    );
+    assert.ok(isModelEvaluationAvailable(aggRw));
+    const pooledN = aggRw.directionalStats?.totalTestPredictions ?? 0;
+    const pooledAcc = aggRw.directionalStats?.pooledDirectionalAccuracyPct ?? 0;
+    assert.ok(pooledN >= 800, `Expected >=800 random-walk test predictions, got ${pooledN}`);
+    // 3.5 * binomial standard error around 50%: SE = 50 / sqrt(N) ~ 1.64 pp -> 3.5*SE ~ 5.8 pp
+    const sePct = 50 / Math.sqrt(pooledN);
+    assert.ok(
+      Math.abs(pooledAcc - 50) <= 3.5 * sePct,
+      `Expected random-walk pooled directional accuracy ${pooledAcc}% within +/-${(3.5 * sePct).toFixed(2)}% of 50% (N=${pooledN})`
+    );
+    clearEvaluationCaches();
+
+    // Sanity check threshold assertions [45%, 55%]
+    assert.equal(DIRECTIONAL_SANITY_MIN_PCT, 45);
+    assert.equal(DIRECTIONAL_SANITY_MAX_PCT, 55);
+    assert.equal(checkPooledDirectionalSanity(45, 'TEST'), null);
+    assert.equal(checkPooledDirectionalSanity(50.4, 'TEST'), null);
+    assert.equal(checkPooledDirectionalSanity(55, 'TEST'), null);
+    const lowWarn = checkPooledDirectionalSanity(44.99, 'TEST');
+    const highWarn = checkPooledDirectionalSanity(55.01, 'TEST');
+    assert.ok(lowWarn && /manual review/i.test(lowWarn));
+    assert.ok(highWarn && /manual review/i.test(highWarn));
   });
 });
 

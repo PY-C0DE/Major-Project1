@@ -168,7 +168,7 @@ export function runConformalPrediction(
     }
     sumPctErrors += (Math.abs(item.actual - item.predPrice) / item.actual) * 100;
     const actualRet = (item.actual - item.prevPrice) / item.prevPrice;
-    if (actualRet !== 0) {
+    if (actualRet !== 0 && item.predRet !== 0) {
       dirEligible++;
       if ((item.predRet > 0 && actualRet > 0) || (item.predRet < 0 && actualRet < 0)) {
         dirHits++;

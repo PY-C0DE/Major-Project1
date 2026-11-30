@@ -419,6 +419,7 @@ export interface SentimentAblationArmMetrics {
   directionalEdgeVsAlwaysUp95CI: [number, number] | null;
   conformalCoverage: number;
   flatDaysExcluded?: number;
+  noCallDaysExcluded?: number;
   directionalEligibleSamples?: number;
 }
 
@@ -518,6 +519,7 @@ export interface AssetBreakdownItem {
   directionalAccuracy: number | null;
   alwaysUpAccuracy: number | null;
   flatDaysExcluded?: number;
+  noCallDaysExcluded?: number;
   directionalEligibleDays?: number;
   lowActivity?: boolean;
   samples: number;
@@ -549,6 +551,7 @@ export interface PooledDirectionalStats {
   pooledAlwaysUpAccuracyPct: number;
   wilson95CI: [number, number];
   flatDaysExcluded?: number;
+  noCallDaysExcluded?: number;
   lowActivityExcludedAssetsCount?: number;
   lowActivityExcludedPredictionsCount?: number;
   binomialPValueVsAlwaysUp?: number | null;
@@ -625,6 +628,8 @@ export interface ModelEvaluation {
   alwaysUpAccuracy?: number | null;
   flatDaysExcluded?: number;
   totalFlatDaysExcluded?: number;
+  noCallDaysExcluded?: number;
+  totalNoCallDaysExcluded?: number;
   directionalEligibleDays?: number;
   lowActivity?: boolean;
   lowActivityExcludedAssetsCount?: number;
@@ -711,6 +716,7 @@ export interface UniverseBreakdownMetrics {
   directionalAccuracy: number | null;
   alwaysUpAccuracy: number | null;
   totalFlatDaysExcluded?: number;
+  totalNoCallDaysExcluded?: number;
   lowActivityExcludedAssetsCount?: number;
   lowActivityExcludedPredictionsCount?: number;
   beatNaiveCount: number;
@@ -826,6 +832,7 @@ export interface ModelAuditResponse {
   testWindowEnd?: string;
   totalTestPredictions?: number;
   totalFlatDaysExcluded?: number;
+  totalNoCallDaysExcluded?: number;
   lowActivityExcludedAssetsCount?: number;
   lowActivityExcludedPredictionsCount?: number;
   priceAccuracy?: number;

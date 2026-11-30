@@ -534,48 +534,62 @@ describe('Step 3 — MarketDataProvider Abstraction (Retries, Rate Limiting, Cac
     }
   });
 
-  it('sends Twelve Data symbol and exchange query parameters cleanly for .NS, .BO, .KS and global suffixes in getHistory & getQuote', async () => {
-    // 1. Unit assertions for mapTickerToTwelveDataParams across India, Korea, Europe, Japan, UK, US
+  it('sends Twelve Data symbol, exchange, and mic_code query parameters cleanly for .NS, .BO, .KS, .KQ, .L, .SA and global suffixes in getHistory & getQuote', async () => {
+    // 1. Unit assertions for mapTickerToTwelveDataParams across India, Korea, Europe, Japan, UK, Brazil, US
     assert.deepEqual(mapTickerToTwelveDataParams('RELIANCE.NS'), {
       symbol: 'RELIANCE',
       exchange: 'NSE',
+      micCode: 'XNSE',
       qualifiedSymbol: 'RELIANCE:NSE',
       mic: 'XNSE'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('TCS.BO'), {
       symbol: 'TCS',
       exchange: 'BSE',
+      micCode: 'XBOM',
       qualifiedSymbol: 'TCS:BSE',
       mic: 'XBOM'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('005930.KS'), {
       symbol: '005930',
       exchange: 'KRX',
+      micCode: 'XKRX',
       qualifiedSymbol: '005930:KRX',
       mic: 'XKRX'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('247540.KQ'), {
       symbol: '247540',
-      exchange: 'KOSDAQ',
-      qualifiedSymbol: '247540:KOSDAQ',
+      exchange: 'KRX',
+      micCode: 'XKRX',
+      qualifiedSymbol: '247540:KRX',
       mic: 'XKOS'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('AZN.L'), {
       symbol: 'AZN',
       exchange: 'LSE',
+      micCode: 'XLON',
       qualifiedSymbol: 'AZN:LSE',
       mic: 'XLON'
+    });
+    assert.deepEqual(mapTickerToTwelveDataParams('PETR4.SA'), {
+      symbol: 'PETR4',
+      exchange: 'Bovespa',
+      micCode: 'BVMF',
+      qualifiedSymbol: 'PETR4:Bovespa',
+      mic: 'BVMF'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('SAP.DE'), {
       symbol: 'SAP',
       exchange: 'XETR',
+      micCode: 'XETR',
       qualifiedSymbol: 'SAP:XETR',
       mic: 'XETR'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('7203.T'), {
       symbol: '7203',
-      exchange: 'TSE',
-      qualifiedSymbol: '7203:TSE',
+      exchange: 'JPX',
+      micCode: 'XJPX',
+      qualifiedSymbol: '7203:JPX',
       mic: 'XTKS'
     });
     assert.deepEqual(mapTickerToTwelveDataParams('AAPL'), {
@@ -583,10 +597,17 @@ describe('Step 3 — MarketDataProvider Abstraction (Retries, Rate Limiting, Cac
       qualifiedSymbol: 'AAPL',
       mic: 'XNAS'
     });
+    assert.deepEqual(mapTickerToTwelveDataParams('BRK-B'), {
+      symbol: 'BRK.B',
+      qualifiedSymbol: 'BRK.B',
+      mic: 'XNAS'
+    });
     // Preserves qualifiedSymbol compatibility for mapTickerToTwelveDataSymbol
     assert.equal(mapTickerToTwelveDataSymbol('RELIANCE.NS'), 'RELIANCE:NSE');
     assert.equal(mapTickerToTwelveDataSymbol('TCS.BO'), 'TCS:BSE');
     assert.equal(mapTickerToTwelveDataSymbol('005930.KS'), '005930:KRX');
+    assert.equal(mapTickerToTwelveDataSymbol('035720.KQ'), '035720:KRX');
+    assert.equal(mapTickerToTwelveDataSymbol('PETR4.SA'), 'PETR4:Bovespa');
 
     // 2. Verify actual URL query strings emitted by TwelveDataMarketDataProvider.getHistory & .getQuote
     const sampleBars = makeLiveTradingSeries(60, '2026-01-02', 3);
@@ -627,28 +648,44 @@ describe('Step 3 — MarketDataProvider Abstraction (Retries, Rate Limiting, Cac
       maxRequestsPerMinute: 100
     });
 
-    for (const sym of ['RELIANCE.NS', 'TCS.BO', '005930.KS', 'AAPL']) {
+    for (const sym of ['RELIANCE.NS', 'TCS.BO', '005930.KS', '035720.KQ', 'AZN.L', 'PETR4.SA', 'OR.PA', 'NOVO-B.CO', 'AAPL']) {
       await td.getHistory(sym, 60);
       await td.getQuote(sym);
     }
 
     const parsedUrls = seenUrls.map((u) => new URL(u));
-    const checkEndpoint = (pathname: string, expectedSymbol: string, expectedExchange: string | null) => {
+    const checkEndpoint = (
+      pathname: string,
+      expectedSymbol: string,
+      expectedExchange: string | null,
+      expectedMicCode: string | null
+    ) => {
       const match = parsedUrls.find(
         (u) => u.pathname === pathname && u.searchParams.get('symbol') === expectedSymbol
       );
       assert.ok(match, `Expected ${pathname} call with symbol=${expectedSymbol}; saw ${seenUrls.join(', ')}`);
       assert.equal(match.searchParams.get('exchange'), expectedExchange);
+      assert.equal(match.searchParams.get('mic_code'), expectedMicCode);
     };
 
-    checkEndpoint('/time_series', 'RELIANCE', 'NSE');
-    checkEndpoint('/quote', 'RELIANCE', 'NSE');
-    checkEndpoint('/time_series', 'TCS', 'BSE');
-    checkEndpoint('/quote', 'TCS', 'BSE');
-    checkEndpoint('/time_series', '005930', 'KRX');
-    checkEndpoint('/quote', '005930', 'KRX');
-    checkEndpoint('/time_series', 'AAPL', null);
-    checkEndpoint('/quote', 'AAPL', null);
+    checkEndpoint('/time_series', 'RELIANCE', 'NSE', 'XNSE');
+    checkEndpoint('/quote', 'RELIANCE', 'NSE', 'XNSE');
+    checkEndpoint('/time_series', 'TCS', 'BSE', 'XBOM');
+    checkEndpoint('/quote', 'TCS', 'BSE', 'XBOM');
+    checkEndpoint('/time_series', '005930', 'KRX', 'XKRX');
+    checkEndpoint('/quote', '005930', 'KRX', 'XKRX');
+    checkEndpoint('/time_series', '035720', 'KRX', 'XKRX');
+    checkEndpoint('/quote', '035720', 'KRX', 'XKRX');
+    checkEndpoint('/time_series', 'AZN', 'LSE', 'XLON');
+    checkEndpoint('/quote', 'AZN', 'LSE', 'XLON');
+    checkEndpoint('/time_series', 'PETR4', 'Bovespa', 'BVMF');
+    checkEndpoint('/quote', 'PETR4', 'Bovespa', 'BVMF');
+    checkEndpoint('/time_series', 'OR', 'Euronext', 'XPAR');
+    checkEndpoint('/quote', 'OR', 'Euronext', 'XPAR');
+    checkEndpoint('/time_series', 'NOVO.B', 'OMXC', 'XCSE');
+    checkEndpoint('/quote', 'NOVO.B', 'OMXC', 'XCSE');
+    checkEndpoint('/time_series', 'AAPL', null, null);
+    checkEndpoint('/quote', 'AAPL', null, null);
 
     // 3. Verify fallbackByReason telemetry breakdown in buildModelAuditPayload when primary fails with 429 vs upstream_error
     const liveSeries = makeLiveTradingSeries(180, '2025-10-01', 4);
@@ -850,35 +887,35 @@ describe('Step 4 — Exchange Calendars, Holidays, DST Transitions & Exchange-Lo
       ['TCS.BO', undefined, 'TCS:BSE'],
       ['AZN.L', undefined, 'AZN:LSE'],
       ['SAP.DE', undefined, 'SAP:XETR'],
-      ['MC.PA', undefined, 'MC:EPA'],
-      ['ASML.AS', undefined, 'ASML:AMS'],
-      ['ABI.BR', undefined, 'ABI:EBR'],
-      ['EDP.LS', undefined, 'EDP:BVL'],
+      ['MC.PA', undefined, 'MC:Euronext'],
+      ['ASML.AS', undefined, 'ASML:Euronext'],
+      ['ABI.BR', undefined, 'ABI:Euronext'],
+      ['EDP.LS', undefined, 'EDP:Euronext'],
       ['RYA.IR', undefined, 'RYA:ISE'],
-      ['OMV.VI', undefined, 'OMV:VIE'],
+      ['OMV.VI', undefined, 'OMV:VSE'],
       ['PKO.WA', undefined, 'PKO:GPW'],
       ['THYAO.IS', undefined, 'THYAO:BIST'],
       ['NESN.SW', undefined, 'NESN:SIX'],
-      ['7203.T', undefined, '7203:TSE'],
+      ['7203.T', undefined, '7203:JPX'],
       ['0700.HK', undefined, '0700:HKEX'],
       ['005930.KS', undefined, '005930:KRX'],
-      ['035720.KQ', undefined, '035720:KOSDAQ'],
+      ['035720.KQ', undefined, '035720:KRX'],
       ['2330.TW', undefined, '2330:TWSE'],
       ['RY.TO', undefined, 'RY:TSX'],
       ['CBA.AX', undefined, 'CBA:ASX'],
       ['FPH.NZ', undefined, 'FPH:NZX'],
       ['D05.SI', undefined, 'D05:SGX'],
-      ['MAYBANK.KL', undefined, 'MAYBANK:BURSA'],
-      ['PTT.BK', undefined, 'PTT:SET'],
-      ['PETR4.SA', undefined, 'PETR4:BVMF'],
+      ['1155.KL', undefined, '1155:MYX'],
+      ['PTT-R.BK', undefined, 'PTT.R:SET'],
+      ['PETR4.SA', undefined, 'PETR4:Bovespa'],
       ['SAN.MC', undefined, 'SAN:BME'],
-      ['ENI.MI', undefined, 'ENI:MIL'],
+      ['ENI.MI', undefined, 'ENI:MTA'],
       ['600519.SS', undefined, '600519:SSE'],
       ['000001.SZ', undefined, '000001:SZSE'],
-      ['NOVO-B.CO', undefined, 'NOVO-B:OMXC'],
-      ['VOLV-B.ST', undefined, 'VOLV-B:OMX'],
+      ['NOVO-B.CO', undefined, 'NOVO.B:OMXC'],
+      ['VOLV-B.ST', undefined, 'VOLV.B:OMX'],
       ['NOKIA.HE', undefined, 'NOKIA:OMXH'],
-      ['EQNR.OL', undefined, 'EQNR:OSL'],
+      ['EQNR.OL', undefined, 'EQNR:OSE'],
       ['NPN.JO', undefined, 'NPN:JSE'],
       ['WALMEX.MX', undefined, 'WALMEX:BMV'],
       ['BBCA.JK', undefined, 'BBCA:IDX']

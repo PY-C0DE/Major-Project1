@@ -603,6 +603,7 @@ export function runModelEvaluation(
   let inBoundsCount = 0;
   let prodDirCount = 0;
   let flatDaysExcluded = 0;
+  let noCallDaysExcluded = 0;
   let dirEligibleCount = 0;
 
   // Actual mean for R^2 calculation
@@ -640,7 +641,10 @@ export function runModelEvaluation(
     // Causal one-step-ahead prediction using active walk-forward model (Stein-calibrated)
     const basePredReturn = predictEnsembleReturn(activeModel, bars, i - 1, false, featureCache);
     const predictedReturn = basePredReturn + 0.02 * onlineOosBias;
-    const predicted = Number((prevClose * (1 + predictedReturn)).toFixed(2));
+    const rawPredicted = prevClose * (1 + predictedReturn);
+    // Directional diff strictly from unrounded forecast before rounding displayed/backtest price
+    const predDiff = rawPredicted - prevClose;
+    const predicted = Number(rawPredicted.toFixed(2));
 
     // Update online OOS bias strictly AFTER bar `i` is realized (zero lookahead)
     const realizedReturn = prevClose > 0 ? (actual - prevClose) / prevClose : 0;
@@ -694,11 +698,13 @@ export function runModelEvaluation(
     baselineRwSq += rwAbs * rwAbs;
     baselineRwPct += actual !== 0 ? rwAbs / actual : 0;
 
-    // Directional accuracy: exclude flat days (actualDiff === 0) identically across model, Always-Up, Persistence, SMA, and OLS
+    // Directional accuracy: exclude flat days (actualDiff === 0) and no-call days (predDiff === 0)
+    // identically across model, Always-Up, Persistence, SMA, and OLS
     const actualDiff = actual - prevClose;
-    const predDiff = predicted - prevClose;
     if (actualDiff === 0) {
       flatDaysExcluded++;
+    } else if (predDiff === 0) {
+      noCallDaysExcluded++;
     } else {
       dirEligibleCount++;
       const modelHit = (actualDiff > 0 && predDiff > 0) || (actualDiff < 0 && predDiff < 0);
@@ -712,7 +718,7 @@ export function runModelEvaluation(
         baselineLinDirCount++;
       }
 
-      // Baseline 4: Always-Up Directional Baseline (scored on same non-flat days)
+      // Baseline 4: Always-Up Directional Baseline (scored on same eligible days)
       const alwaysUpHit = actualDiff > 0;
       if (alwaysUpHit) {
         baselineAlwaysUpDirCount++;
@@ -724,7 +730,7 @@ export function runModelEvaluation(
         alwaysUpHit
       });
 
-      // Baseline 5: Persistence Directional Baseline (scored on same non-flat days)
+      // Baseline 5: Persistence Directional Baseline (scored on same eligible days)
       if (i >= 2 && bars[i - 2]?.close !== undefined) {
         const priorDiff = prevClose - bars[i - 2].close;
         baselinePersistEligible++;
@@ -893,6 +899,7 @@ export function runModelEvaluation(
       pooledAlwaysUpAccuracyPct: Number(((baselineAlwaysUpDirCount / dirEligibleCount) * 100).toFixed(2)),
       wilson95CI: computeWilson95Interval(prodDirCount, dirEligibleCount),
       flatDaysExcluded,
+      noCallDaysExcluded,
       binomialPValueVsAlwaysUp: computeBinomialOneSidedPValue(
         prodDirCount,
         dirEligibleCount,
@@ -946,6 +953,7 @@ export function runModelEvaluation(
     directionalAccuracy,
     alwaysUpAccuracy,
     flatDaysExcluded,
+    noCallDaysExcluded,
     directionalEligibleDays: dirEligibleCount,
     lowActivity,
     priceAccuracy,
@@ -1249,9 +1257,11 @@ interface MatchedAblationObs {
   date: string;
   actual: number;
   prevClose: number;
+  rawPredA: number;
   predA: number;
   lowerA: number;
   upperA: number;
+  rawPredB: number;
   predB: number;
   lowerB: number;
   upperB: number;
@@ -1278,12 +1288,14 @@ function summarizeAblationArm(
   let alwaysUpHits = 0;
   let dirEligible = 0;
   let flatDaysExcluded = 0;
+  let noCallDaysExcluded = 0;
   let inBounds = 0;
 
   const seriesByTicker = new Map<string, DailyHitRecord[]>();
 
   for (const o of obs) {
     const pred = isArmB ? o.predB : o.predA;
+    const rawPred = isArmB ? o.rawPredB : o.rawPredA;
     const lo = isArmB ? o.lowerB : o.lowerA;
     const hi = isArmB ? o.upperB : o.upperA;
 
@@ -1300,9 +1312,11 @@ function summarizeAblationArm(
     if (o.actual >= lo && o.actual <= hi) inBounds++;
 
     const actualDiff = o.actual - o.prevClose;
-    const predDiff = pred - o.prevClose;
+    const predDiff = rawPred - o.prevClose;
     if (actualDiff === 0) {
       flatDaysExcluded++;
+    } else if (predDiff === 0) {
+      noCallDaysExcluded++;
     } else {
       dirEligible++;
       const modelHit = (actualDiff > 0 && predDiff > 0) || (actualDiff < 0 && predDiff < 0);
@@ -1358,6 +1372,7 @@ function summarizeAblationArm(
     directionalEdgeVsAlwaysUp95CI: boot ? boot.ci95 : null,
     conformalCoverage,
     flatDaysExcluded,
+    noCallDaysExcluded,
     directionalEligibleSamples: dirEligible
   };
 }
@@ -1483,11 +1498,13 @@ export function evaluateSentimentAblationOnSeries(
       const realizedReturn = prevClose > 0 ? (actual - prevClose) / prevClose : 0;
 
       const baseRetA = predictEnsembleReturn(activeModelA, bars, i - 1, false, featureCache);
-      const predA = Number((prevClose * (1 + baseRetA + 0.02 * onlineBiasA)).toFixed(2));
+      const rawPredA = prevClose * (1 + baseRetA + 0.02 * onlineBiasA);
+      const predA = Number(rawPredA.toFixed(2));
       onlineBiasA = Math.max(-0.008, Math.min(0.008, 0.85 * onlineBiasA + 0.15 * (realizedReturn - baseRetA)));
 
       const baseRetB = predictEnsembleReturn(activeModelB, bars, i - 1, false, featureCache, sentimentMatrix[i - 1]);
-      const predB = Number((prevClose * (1 + baseRetB + 0.02 * onlineBiasB)).toFixed(2));
+      const rawPredB = prevClose * (1 + baseRetB + 0.02 * onlineBiasB);
+      const predB = Number(rawPredB.toFixed(2));
       onlineBiasB = Math.max(-0.008, Math.min(0.008, 0.85 * onlineBiasB + 0.15 * (realizedReturn - baseRetB)));
 
       // Strictly evaluate only bars where causal prior-day sentiment was non-missing (missingIndicator === 0)
@@ -1500,9 +1517,11 @@ export function evaluateSentimentAblationOnSeries(
           date: bars[i].date,
           actual,
           prevClose,
+          rawPredA,
           predA,
           lowerA: Number((predA - bandA).toFixed(2)),
           upperA: Number((predA + bandA).toFixed(2)),
+          rawPredB,
           predB,
           lowerB: Number((predB - bandB).toFixed(2)),
           upperB: Number((predB + bandB).toFixed(2))
@@ -1547,15 +1566,17 @@ export function evaluateSentimentAblationOnSeries(
     const errA = Math.abs(o.actual - o.predA);
     const errB = Math.abs(o.actual - o.predB);
     const actualDiff = o.actual - o.prevClose;
-    const isNonFlat = actualDiff !== 0;
-    const hitA = isNonFlat && ((actualDiff > 0 && o.predA - o.prevClose > 0) || (actualDiff < 0 && o.predA - o.prevClose < 0)) ? 1 : 0;
-    const hitB = isNonFlat && ((actualDiff > 0 && o.predB - o.prevClose > 0) || (actualDiff < 0 && o.predB - o.prevClose < 0)) ? 1 : 0;
-    if (isNonFlat) totalDirMatched++;
+    const predDiffA = o.rawPredA - o.prevClose;
+    const predDiffB = o.rawPredB - o.prevClose;
+    const isDirEligible = actualDiff !== 0 && predDiffA !== 0 && predDiffB !== 0;
+    const hitA = isDirEligible && ((actualDiff > 0 && predDiffA > 0) || (actualDiff < 0 && predDiffA < 0)) ? 1 : 0;
+    const hitB = isDirEligible && ((actualDiff > 0 && predDiffB > 0) || (actualDiff < 0 && predDiffB < 0)) ? 1 : 0;
+    if (isDirEligible) totalDirMatched++;
 
     const existing = clusterMap.get(o.date) || { n: 0, dirN: 0, sumAbsDiff: 0, sumDirDiff: 0 };
     existing.n += 1;
     existing.sumAbsDiff += errB - errA;
-    if (isNonFlat) {
+    if (isDirEligible) {
       existing.dirN += 1;
       existing.sumDirDiff += hitB - hitA;
     }
@@ -1800,6 +1821,7 @@ export function computeBreakdownStatsForEvaluations(
       : 0;
 
   const totalFlatDaysExcluded = subset.reduce((acc, e) => acc + (e.flatDaysExcluded ?? 0), 0);
+  const totalNoCallDaysExcluded = subset.reduce((acc, e) => acc + (e.noCallDaysExcluded ?? 0), 0);
   const lowActivityExcludedAssets = subset.filter((e) => Boolean(e.lowActivity));
   const lowActivityExcludedAssetsCount = lowActivityExcludedAssets.length;
   const lowActivityExcludedPredictionsCount = lowActivityExcludedAssets.reduce(
@@ -1883,6 +1905,7 @@ export function computeBreakdownStatsForEvaluations(
       pooledAlwaysUpAccuracyPct: alwaysUpAccuracy,
       wilson95CI: computeWilson95Interval(pooledModelHits, pooledTotal),
       flatDaysExcluded: totalFlatDaysExcluded,
+      noCallDaysExcluded: totalNoCallDaysExcluded,
       lowActivityExcludedAssetsCount,
       lowActivityExcludedPredictionsCount,
       ...(dirCount === 1
@@ -1928,6 +1951,7 @@ export function computeBreakdownStatsForEvaluations(
     directionalAccuracy: avgDir,
     alwaysUpAccuracy,
     totalFlatDaysExcluded,
+    totalNoCallDaysExcluded,
     lowActivityExcludedAssetsCount,
     lowActivityExcludedPredictionsCount,
     beatNaiveCount,
@@ -2380,6 +2404,7 @@ export async function runAggregateModelEvaluation(
     ? rmseVals.reduce((acc, v) => acc + v, 0) / count
     : null;
   const totalFlatDaysExcluded = evaluations.reduce((acc, e) => acc + (e.flatDaysExcluded ?? 0), 0);
+  const totalNoCallDaysExcluded = evaluations.reduce((acc, e) => acc + (e.noCallDaysExcluded ?? 0), 0);
   const lowActivityExcludedAssets = evaluations.filter((e) => Boolean(e.lowActivity));
   const lowActivityExcludedAssetsCount = lowActivityExcludedAssets.length;
   const lowActivityExcludedPredictionsCount = lowActivityExcludedAssets.reduce(
@@ -2464,6 +2489,7 @@ export async function runAggregateModelEvaluation(
       pooledAlwaysUpAccuracyPct: Number((pooledAlwaysUpRate * 100).toFixed(2)),
       wilson95CI: computeWilson95Interval(pooledModelHits, pooledTotal),
       flatDaysExcluded: totalFlatDaysExcluded,
+      noCallDaysExcluded: totalNoCallDaysExcluded,
       lowActivityExcludedAssetsCount,
       lowActivityExcludedPredictionsCount,
       // Never emit a pooled i.i.d. binomial p-value across correlated cross-asset portfolios
@@ -2609,6 +2635,7 @@ export async function runAggregateModelEvaluation(
       directionalAccuracy: e.directionalAccuracy != null ? Number(e.directionalAccuracy.toFixed(1)) : null,
       alwaysUpAccuracy: e.alwaysUpAccuracy != null ? Number(e.alwaysUpAccuracy.toFixed(1)) : null,
       flatDaysExcluded: e.flatDaysExcluded ?? 0,
+      noCallDaysExcluded: e.noCallDaysExcluded ?? 0,
       directionalEligibleDays: e.directionalEligibleDays ?? e.totalBacktestSamples,
       lowActivity: Boolean(e.lowActivity),
       samples: e.totalBacktestSamples,
@@ -2784,6 +2811,7 @@ export async function runAggregateModelEvaluation(
     directionalAccuracy: avgDir !== null ? Number(avgDir.toFixed(1)) : null,
     alwaysUpAccuracy: directionalStats ? directionalStats.pooledAlwaysUpAccuracyPct : null,
     totalFlatDaysExcluded,
+    totalNoCallDaysExcluded,
     lowActivityExcludedAssetsCount,
     lowActivityExcludedPredictionsCount,
     priceAccuracy: avgPriceAccuracy,
@@ -2891,6 +2919,7 @@ export function buildModelAuditPayload(
       testWindowEnd: evaluation.testWindowEnd,
       totalTestPredictions: evaluation.totalBacktestSamples,
       totalFlatDaysExcluded: evaluation.totalFlatDaysExcluded ?? evaluation.flatDaysExcluded ?? 0,
+      totalNoCallDaysExcluded: evaluation.totalNoCallDaysExcluded ?? evaluation.noCallDaysExcluded ?? 0,
       lowActivityExcludedAssetsCount: evaluation.lowActivityExcludedAssetsCount ?? 0,
       lowActivityExcludedPredictionsCount: evaluation.lowActivityExcludedPredictionsCount ?? 0,
       priceAccuracy: evaluation.priceAccuracy ?? (100 - evaluation.mape),
@@ -2942,6 +2971,7 @@ export function buildModelAuditPayload(
     testWindowEnd: evaluation.testWindowEnd,
     totalTestPredictions: evaluation.totalBacktestSamples,
     totalFlatDaysExcluded: evaluation.flatDaysExcluded ?? 0,
+    totalNoCallDaysExcluded: evaluation.noCallDaysExcluded ?? 0,
     lowActivityExcludedAssetsCount: evaluation.lowActivity ? 1 : 0,
     lowActivityExcludedPredictionsCount: evaluation.lowActivity ? evaluation.totalBacktestSamples : 0,
     priceAccuracy: evaluation.priceAccuracy ?? (100 - evaluation.mape),
@@ -2978,6 +3008,7 @@ export function buildModelAuditPayload(
         directionalAccuracy: evaluation.directionalAccuracy != null ? Number(evaluation.directionalAccuracy.toFixed(1)) : null,
         alwaysUpAccuracy: evaluation.alwaysUpAccuracy != null ? Number(evaluation.alwaysUpAccuracy.toFixed(1)) : null,
         flatDaysExcluded: evaluation.flatDaysExcluded ?? 0,
+        noCallDaysExcluded: evaluation.noCallDaysExcluded ?? 0,
         directionalEligibleDays: evaluation.directionalEligibleDays ?? evaluation.totalBacktestSamples,
         lowActivity: Boolean(evaluation.lowActivity),
         samples: evaluation.totalBacktestSamples,
@@ -2988,6 +3019,25 @@ export function buildModelAuditPayload(
       }
     ]
   };
+}
+
+export const DIRECTIONAL_SANITY_MIN_PCT = 45;
+export const DIRECTIONAL_SANITY_MAX_PCT = 55;
+
+export function checkPooledDirectionalSanity(
+  pooledDirectionalAccuracyPct: number | null | undefined,
+  scopeLabel = 'Audit'
+): string | null {
+  if (pooledDirectionalAccuracyPct == null || !Number.isFinite(pooledDirectionalAccuracyPct)) {
+    return null;
+  }
+  if (
+    pooledDirectionalAccuracyPct < DIRECTIONAL_SANITY_MIN_PCT ||
+    pooledDirectionalAccuracyPct > DIRECTIONAL_SANITY_MAX_PCT
+  ) {
+    return `[Audit Sanity Warning] Pooled model directional accuracy for ${scopeLabel} is ${pooledDirectionalAccuracyPct}% (outside ${DIRECTIONAL_SANITY_MIN_PCT}%-${DIRECTIONAL_SANITY_MAX_PCT}% range) — manual review required.`;
+  }
+  return null;
 }
 
 

@@ -33,6 +33,7 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     'directionalAccuracyPct',
     'alwaysUpAccuracyPct',
     'flatDaysExcluded',
+    'noCallDaysExcluded',
     'directionalEligibleDays',
     'lowActivity',
     'mae',
@@ -66,6 +67,7 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     row.directionalAccuracy ?? '',
     row.alwaysUpAccuracy ?? '',
     row.flatDaysExcluded ?? 0,
+    row.noCallDaysExcluded ?? 0,
     row.directionalEligibleDays ?? row.samples,
     row.lowActivity ? 'true' : 'false',
     row.mae != null ? row.mae.toFixed(2) : '',
@@ -108,9 +110,9 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
           `# shortTestWindow: threshold=${audit.minTestPredictionsThreshold ?? 120}, shortWindowAssetsCount=${audit.shortTestWindowCount}`
         ]
       : []),
-    ...(audit.totalFlatDaysExcluded !== undefined || audit.lowActivityExcludedAssetsCount !== undefined
+    ...(audit.totalFlatDaysExcluded !== undefined || audit.totalNoCallDaysExcluded !== undefined || audit.lowActivityExcludedAssetsCount !== undefined
       ? [
-          `# flatDayFiltering: rule="exclude actualDiff===0 from directional metrics; exclude lowActivity (>10% flat) from pooled/breakdown directional results while keeping rows in CSV", totalFlatDaysExcluded=${audit.totalFlatDaysExcluded ?? 0}, lowActivityAssetsExcluded=${audit.lowActivityExcludedAssetsCount ?? 0}, lowActivityPredictionsExcluded=${audit.lowActivityExcludedPredictionsCount ?? 0}`
+          `# flatDayFiltering: rule="exclude actualDiff===0 and no-call predDiff===0 from directional metrics; exclude lowActivity (>10% flat) from pooled/breakdown directional results while keeping rows in CSV", totalFlatDaysExcluded=${audit.totalFlatDaysExcluded ?? 0}, totalNoCallDaysExcluded=${audit.totalNoCallDaysExcluded ?? 0}, lowActivityAssetsExcluded=${audit.lowActivityExcludedAssetsCount ?? 0}, lowActivityPredictionsExcluded=${audit.lowActivityExcludedPredictionsCount ?? 0}`
         ]
       : []),
     ...(cv
