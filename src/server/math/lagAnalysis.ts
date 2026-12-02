@@ -22,7 +22,7 @@ import {
   LagAnalysisResult,
   LagCorrelationPoint
 } from '../../types';
-import { BOOTSTRAP_SEED, mulberry32 } from './evaluation';
+import { BOOTSTRAP_SEED, mulberry32 } from './prng';
 import { alignSentimentRecordsToExchangeCalendar } from './exchangeCalendar';
 
 export const LAG_WINDOW_MIN = -5;

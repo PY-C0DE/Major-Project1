@@ -177,10 +177,11 @@ export const brokerOrderSchema = z.object({
 });
 
 export const createBackgroundJobSchema = z.object({
-  type: z.enum(['audit', 'backfill', 'refit', 'ticker_refresh']),
+  type: z.enum(['audit', 'backfill', 'refit', 'ticker_refresh', 'universe_sentiment']),
   ticker: z.string().trim().min(1).max(40).optional(),
   tickers: z.array(z.string().trim().min(1).max(40)).max(100).optional(),
-  maxArticles: z.coerce.number().int().min(1).max(50).optional()
+  maxArticles: z.coerce.number().int().min(1).max(50).optional(),
+  limit: z.coerce.number().int().min(1).max(1000).optional()
 });
 
 export const verifyEmailRequestSchema = z.object({

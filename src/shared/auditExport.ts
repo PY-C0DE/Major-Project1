@@ -200,16 +200,71 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
   }
 
   const sa = audit.sentimentAblation;
+  const languageGroupLines: string[] = [];
+  if (sa?.byLanguageGroup) {
+    for (const [groupKey, grp] of Object.entries(sa.byLanguageGroup)) {
+      if (grp.available && grp.pairedDiff && grp.priceOnly && grp.pricePlusSentiment) {
+        const maePart = grp.pairedDiff.maeDiff != null && grp.pairedDiff.maeDiffCI95
+          ? `deltaMae=${grp.pairedDiff.maeDiff} ci95=[${grp.pairedDiff.maeDiffCI95[0]}, ${grp.pairedDiff.maeDiffCI95[1]}]`
+          : 'deltaMae=n/a(mixed)';
+        const dirPart = grp.pairedDiff.directionalAccuracyDiffPp != null && grp.pairedDiff.directionalAccuracyDiffCI95
+          ? `deltaDirAcc=${grp.pairedDiff.directionalAccuracyDiffPp}pp ci95=[${grp.pairedDiff.directionalAccuracyDiffCI95[0]}, ${grp.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`
+          : 'deltaDirAcc=n/a';
+        languageGroupLines.push(
+          `# Sentiment Ablation Language Group [${groupKey}]: samples=${grp.matchedSamples}, dates=${grp.matchedDates}, assets=${grp.matchedAssetsCount}, deltaPriceAcc=${grp.pairedDiff.priceAccuracyDiffPct}%, ${maePart}, ${dirPart}, significant=${grp.pairedDiff.statisticallySignificantImprovement}`
+        );
+      } else {
+        languageGroupLines.push(
+          `# Sentiment Ablation Language Group [${groupKey}]: available=false, samples=${grp.matchedSamples}, dates=${grp.matchedDates}, assets=${grp.matchedAssetsCount}, reason="${grp.reason ?? 'insufficient overlap'}"`
+        );
+      }
+    }
+  }
+  const regionAblationLines: string[] = [];
+  if (sa?.byRegion) {
+    for (const [regionKey, reg] of Object.entries(sa.byRegion)) {
+      if (reg.available && reg.pairedDiff && reg.priceOnly && reg.pricePlusSentiment) {
+        const maePart = reg.pairedDiff.maeDiff != null && reg.pairedDiff.maeDiffCI95
+          ? `deltaMae=${reg.pairedDiff.maeDiff} ci95=[${reg.pairedDiff.maeDiffCI95[0]}, ${reg.pairedDiff.maeDiffCI95[1]}]`
+          : 'deltaMae=n/a(mixed)';
+        const dirPart = reg.pairedDiff.directionalAccuracyDiffPp != null && reg.pairedDiff.directionalAccuracyDiffCI95
+          ? `deltaDirAcc=${reg.pairedDiff.directionalAccuracyDiffPp}pp ci95=[${reg.pairedDiff.directionalAccuracyDiffCI95[0]}, ${reg.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`
+          : 'deltaDirAcc=n/a';
+        regionAblationLines.push(
+          `# Sentiment Ablation Region [${regionKey}]: samples=${reg.matchedSamples}, dates=${reg.matchedDates}, assets=${reg.matchedAssetsCount}, deltaPriceAcc=${reg.pairedDiff.priceAccuracyDiffPct}%, ${maePart}, ${dirPart}, significant=${reg.pairedDiff.statisticallySignificantImprovement}`
+        );
+      } else {
+        regionAblationLines.push(
+          `# Sentiment Ablation Region [${regionKey}]: available=false, samples=${reg.matchedSamples}, dates=${reg.matchedDates}, assets=${reg.matchedAssetsCount}, reason="${reg.reason ?? 'insufficient overlap'}"`
+        );
+      }
+    }
+  }
   const ablationLines = sa
     ? sa.available && sa.priceOnly && sa.pricePlusSentiment && sa.pairedDiff
       ? [
           `# Sentiment Ablation (Paired Subset): samples=${sa.matchedSamples}, dates=${sa.matchedDates}, assets=${sa.matchedAssetsCount}, currency=${sa.currency ?? 'n/a'}, significant=${sa.pairedDiff.statisticallySignificantImprovement}`,
           `# Sentiment Ablation Price-Only (24f): priceAcc=${sa.priceOnly.priceAccuracy.toFixed(2)}%, mae=${sa.priceOnly.mae != null ? sa.priceOnly.mae.toFixed(4) : 'n/a(mixed)'}, maeSkill=${sa.priceOnly.maeSkillVsNaive ?? 'n/a'}, dirAcc=${sa.priceOnly.directionalAccuracy != null ? `${sa.priceOnly.directionalAccuracy}%` : 'n/a'}, coverage=${sa.priceOnly.conformalCoverage}%`,
           `# Sentiment Ablation Price+Sentiment (28f): priceAcc=${sa.pricePlusSentiment.priceAccuracy.toFixed(2)}%, mae=${sa.pricePlusSentiment.mae != null ? sa.pricePlusSentiment.mae.toFixed(4) : 'n/a(mixed)'}, maeSkill=${sa.pricePlusSentiment.maeSkillVsNaive ?? 'n/a'}, dirAcc=${sa.pricePlusSentiment.directionalAccuracy != null ? `${sa.pricePlusSentiment.directionalAccuracy}%` : 'n/a'}, coverage=${sa.pricePlusSentiment.conformalCoverage}%`,
-          `# Sentiment Ablation Paired Diff (b-a): deltaPriceAcc=${sa.pairedDiff.priceAccuracyDiffPct}%, deltaMae=${sa.pairedDiff.maeDiff != null ? sa.pairedDiff.maeDiff : 'n/a(mixed)'} ci95=${sa.pairedDiff.maeDiffCI95 ? `[${sa.pairedDiff.maeDiffCI95[0]}, ${sa.pairedDiff.maeDiffCI95[1]}]` : 'n/a'}, deltaDirAcc=${sa.pairedDiff.directionalAccuracyDiffPp != null ? `${sa.pairedDiff.directionalAccuracyDiffPp}pp` : 'n/a'} ci95=${sa.pairedDiff.directionalAccuracyDiffCI95 ? `[${sa.pairedDiff.directionalAccuracyDiffCI95[0]}, ${sa.pairedDiff.directionalAccuracyDiffCI95[1]}]pp` : 'n/a'}`
+          `# Sentiment Ablation Paired Diff (b-a): deltaPriceAcc=${sa.pairedDiff.priceAccuracyDiffPct}%, deltaMae=${sa.pairedDiff.maeDiff != null ? sa.pairedDiff.maeDiff : 'n/a(mixed)'} ci95=${sa.pairedDiff.maeDiffCI95 ? `[${sa.pairedDiff.maeDiffCI95[0]}, ${sa.pairedDiff.maeDiffCI95[1]}]` : 'n/a'}, deltaDirAcc=${sa.pairedDiff.directionalAccuracyDiffPp != null ? `${sa.pairedDiff.directionalAccuracyDiffPp}pp` : 'n/a'} ci95=${sa.pairedDiff.directionalAccuracyDiffCI95 ? `[${sa.pairedDiff.directionalAccuracyDiffCI95[0]}, ${sa.pairedDiff.directionalAccuracyDiffCI95[1]}]pp` : 'n/a'}`,
+          ...languageGroupLines,
+          ...regionAblationLines
         ]
       : [
-          `# Sentiment Ablation: available=false, matchedSamples=${sa.matchedSamples}, matchedDates=${sa.matchedDates}, matchedAssets=${sa.matchedAssetsCount}, reason="${sa.reason ?? 'insufficient overlap'}"`
+          `# Sentiment Ablation: available=false, matchedSamples=${sa.matchedSamples}, matchedDates=${sa.matchedDates}, matchedAssets=${sa.matchedAssetsCount}, reason="${sa.reason ?? 'insufficient overlap'}"`,
+          ...languageGroupLines,
+          ...regionAblationLines
+        ]
+    : [];
+
+  const la = audit.lagAnalysis;
+  const lagLines = la
+    ? la.available
+      ? [
+          `# Lag Analysis (Pooled): available=true, totalStoredSentimentDays=${la.totalStoredSentimentDays}, maxPairedDays=${la.maxPairedDays}, minRequiredPairs=${la.minRequiredPairs}, bestLag=${la.bestLag ? `k=${la.bestLag.lag}(rho=${la.bestLag.spearmanRho},r=${la.bestLag.pearsonR},q=${la.bestLag.bhQValue})` : 'none'}, hasSignificantLag=${la.hasSignificantLag}`
+        ]
+      : [
+          `# Lag Analysis (Pooled): available=false, totalStoredSentimentDays=${la.totalStoredSentimentDays}, maxPairedDays=${la.maxPairedDays}, minRequiredPairs=${la.minRequiredPairs}, hasSignificantLag=${la.hasSignificantLag}, reason="${la.reason ?? 'insufficient paired history'}"`
         ]
     : [];
 
@@ -218,6 +273,7 @@ export function buildAuditCsv(audit: ModelAuditResponse, scopeLabel = 'ALL'): st
     ...summaryLines,
     ...breakdownLines,
     ...ablationLines,
+    ...lagLines,
     headers.join(','),
     ...rows.map((r) => r.map(escapeCsvCell).join(','))
   ].join('\n');

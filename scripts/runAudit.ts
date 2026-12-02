@@ -478,6 +478,61 @@ async function main() {
     } else {
       console.log(`Sentiment Ablation: unavailable (${sa.reason})`);
     }
+    if (sa.byLanguageGroup && Object.keys(sa.byLanguageGroup).length > 0) {
+      console.log('Sentiment Ablation By Language Group:');
+      for (const [groupKey, grp] of Object.entries(sa.byLanguageGroup)) {
+        if (grp.available && grp.pairedDiff && grp.priceOnly && grp.pricePlusSentiment) {
+          const maePart = grp.pairedDiff.maeDiff != null && grp.pairedDiff.maeDiffCI95
+            ? `ΔMAE=${grp.pairedDiff.maeDiff} [${grp.pairedDiff.maeDiffCI95[0]}, ${grp.pairedDiff.maeDiffCI95[1]}]`
+            : 'ΔMAE=n/a(mixed)';
+          const dirPart = grp.pairedDiff.directionalAccuracyDiffPp != null && grp.pairedDiff.directionalAccuracyDiffCI95
+            ? `ΔDirAcc=${grp.pairedDiff.directionalAccuracyDiffPp >= 0 ? '+' : ''}${grp.pairedDiff.directionalAccuracyDiffPp}pp [${grp.pairedDiff.directionalAccuracyDiffCI95[0]}, ${grp.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`
+            : 'ΔDirAcc=n/a';
+          console.log(
+            `  - ${groupKey} (${grp.label}): n=${grp.matchedSamples}, dates=${grp.matchedDates}, assets=${grp.matchedAssetsCount} | ΔPriceAcc=${grp.pairedDiff.priceAccuracyDiffPct >= 0 ? '+' : ''}${grp.pairedDiff.priceAccuracyDiffPct.toFixed(2)}% | ${maePart} | ${dirPart} | significant=${grp.pairedDiff.statisticallySignificantImprovement}`
+          );
+        } else {
+          console.log(
+            `  - ${groupKey} (${grp.label}): unavailable (n=${grp.matchedSamples}, dates=${grp.matchedDates}, assets=${grp.matchedAssetsCount})`
+          );
+        }
+      }
+    }
+    if (sa.byRegion && Object.keys(sa.byRegion).length > 0) {
+      console.log('Sentiment Ablation By Region:');
+      for (const [regionKey, reg] of Object.entries(sa.byRegion)) {
+        if (reg.available && reg.pairedDiff && reg.priceOnly && reg.pricePlusSentiment) {
+          const maePart = reg.pairedDiff.maeDiff != null && reg.pairedDiff.maeDiffCI95
+            ? `ΔMAE=${reg.pairedDiff.maeDiff} [${reg.pairedDiff.maeDiffCI95[0]}, ${reg.pairedDiff.maeDiffCI95[1]}]`
+            : 'ΔMAE=n/a(mixed)';
+          const dirPart = reg.pairedDiff.directionalAccuracyDiffPp != null && reg.pairedDiff.directionalAccuracyDiffCI95
+            ? `ΔDirAcc=${reg.pairedDiff.directionalAccuracyDiffPp >= 0 ? '+' : ''}${reg.pairedDiff.directionalAccuracyDiffPp}pp [${reg.pairedDiff.directionalAccuracyDiffCI95[0]}, ${reg.pairedDiff.directionalAccuracyDiffCI95[1]}]pp`
+            : 'ΔDirAcc=n/a';
+          console.log(
+            `  - ${regionKey}: n=${reg.matchedSamples}, dates=${reg.matchedDates}, assets=${reg.matchedAssetsCount} | ΔPriceAcc=${reg.pairedDiff.priceAccuracyDiffPct >= 0 ? '+' : ''}${reg.pairedDiff.priceAccuracyDiffPct.toFixed(2)}% | ${maePart} | ${dirPart} | significant=${reg.pairedDiff.statisticallySignificantImprovement}`
+          );
+        } else {
+          console.log(
+            `  - ${regionKey}: unavailable (n=${reg.matchedSamples}, dates=${reg.matchedDates}, assets=${reg.matchedAssetsCount})`
+          );
+        }
+      }
+    }
+  }
+  const la = audit.lagAnalysis;
+  if (la) {
+    if (la.available) {
+      const bestStr = la.bestLag
+        ? `bestLag=k=${la.bestLag.lag} (rho=${la.bestLag.spearmanRho}, r=${la.bestLag.pearsonR}, q=${la.bestLag.bhQValue})`
+        : 'bestLag=none';
+      console.log(
+        `Lag Analysis      : available=true | totalSentimentDays=${la.totalStoredSentimentDays}, maxPairedDays=${la.maxPairedDays}/${la.minRequiredPairs} | ${bestStr} | significant=${la.hasSignificantLag}`
+      );
+    } else {
+      console.log(
+        `Lag Analysis      : unavailable (${la.reason || 'insufficient paired overlap'}) | totalSentimentDays=${la.totalStoredSentimentDays}, maxPairedDays=${la.maxPairedDays}/${la.minRequiredPairs}`
+      );
+    }
   }
   console.log(`Wrote JSON        : ${jsonPath}`);
   console.log(`Wrote CSV         : ${csvPath}`);

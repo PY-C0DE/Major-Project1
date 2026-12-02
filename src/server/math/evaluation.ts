@@ -24,6 +24,8 @@ import {
   DailySentimentRecord,
   SentimentAblationResult,
   SentimentAblationArmMetrics,
+  SentimentAblationLanguageGroupMetrics,
+  LagAnalysisResult,
   UniverseBreakdownMetrics,
   InsufficientSampleBreakdownItem,
   ProviderTelemetrySummary,
@@ -45,6 +47,7 @@ import {
 import { MIN_CONFORMAL_BARS } from './conformal';
 import { DEFAULT_CONFORMAL_CONFIDENCE } from '../../shared/modelConfig';
 import { inferCurrencyFromTicker } from '../../utils/currency';
+import { resolveExchangeMicInfo } from '../../shared/tickerMetadata';
 import {
   alignSentimentRecordsToExchangeCalendar,
   isExchangeTradingDay,
@@ -52,6 +55,8 @@ import {
   MissingExchangeHolidayDataError
 } from './exchangeCalendar';
 import { getRegionForCountry } from './universeSampling';
+import { computePooledLagAnalysis } from './lagAnalysis';
+import { BOOTSTRAP_SEED, mulberry32 } from './prng';
 import {
   FallbackReasonCode,
   MarketHistoryFetchResult,
@@ -385,17 +390,7 @@ export function computeBinomialOneSidedPValue(hits: number, total: number, p0: n
 }
 
 export const BOOTSTRAP_RESAMPLES = 2000;
-export const BOOTSTRAP_SEED = 20261114;
-
-export function mulberry32(seed: number): () => number {
-  let t = seed >>> 0;
-  return () => {
-    t = (t + 0x6d2b79f5) >>> 0;
-    let r = Math.imul(t ^ (t >>> 15), 1 | t);
-    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
-    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
-  };
-}
+export { BOOTSTRAP_SEED, mulberry32 };
 
 function linearQuantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
@@ -1249,12 +1244,15 @@ export async function computeProjectWideAccuracy(
 
 export const ABLATION_MIN_MATCHED_SAMPLES = 30;
 export const ABLATION_MIN_MATCHED_DATES = 10;
+export const ABLATION_UNIVERSE_MIN_MATCHED_DATES = 60;
 export const ABLATION_BOOTSTRAP_RESAMPLES = BOOTSTRAP_RESAMPLES;
 export const ABLATION_BOOTSTRAP_SEED = BOOTSTRAP_SEED + 73;
 
 interface MatchedAblationObs {
   ticker: string;
   date: string;
+  language: string;
+  region: string;
   actual: number;
   prevClose: number;
   rawPredA: number;
@@ -1377,6 +1375,330 @@ function summarizeAblationArm(
   };
 }
 
+function resolveActiveSentimentLanguageAtBar(
+  bars: Pick<ComputedBar, 'date'>[],
+  alignedRecords: DailySentimentRecord[],
+  barIdx: number,
+  maxLookbackDays = 5
+): string {
+  if (barIdx < 0 || barIdx >= bars.length || alignedRecords.length === 0) return 'en';
+  const barDate = bars[barIdx].date.slice(0, 10);
+  const barDayMs = Date.parse(`${barDate}T00:00:00Z`);
+  if (!Number.isFinite(barDayMs)) return 'en';
+  const predictionDate =
+    barIdx + 1 < bars.length ? bars[barIdx + 1].date.slice(0, 10) : '9999-12-31';
+
+  for (let j = alignedRecords.length - 1; j >= 0; j--) {
+    const rec = alignedRecords[j];
+    if (!rec || rec.articleCount <= 0) continue;
+    if (rec.date >= predictionDate || rec.date > barDate) continue;
+    const recDayMs = Date.parse(`${rec.date.slice(0, 10)}T00:00:00Z`);
+    if (!Number.isFinite(recDayMs)) continue;
+    const ageDays = (barDayMs - recDayMs) / 86_400_000;
+    if (ageDays < 0) continue;
+    if (ageDays > maxLookbackDays) break;
+    return (rec.language || 'en').trim().toLowerCase() || 'en';
+  }
+  return 'en';
+}
+
+function computePairedAblationStats(
+  obs: MatchedAblationObs[],
+  seed: number,
+  resamples: number
+) {
+  const priceOnly = summarizeAblationArm('Price-Only (24 Factors)', obs, seed, resamples);
+  const pricePlusSentiment = summarizeAblationArm('Price + Causal Sentiment (28 Factors)', obs, seed, resamples);
+
+  const clusterMap = new Map<
+    string,
+    { n: number; dirN: number; sumAbsDiff: number; sumDirDiff: number }
+  >();
+  let totalDirMatched = 0;
+  for (const o of obs) {
+    const errA = Math.abs(o.actual - o.predA);
+    const errB = Math.abs(o.actual - o.predB);
+    const actualDiff = o.actual - o.prevClose;
+    const predDiffA = o.rawPredA - o.prevClose;
+    const predDiffB = o.rawPredB - o.prevClose;
+    const isDirEligible = actualDiff !== 0 && predDiffA !== 0 && predDiffB !== 0;
+    const hitA = isDirEligible && ((actualDiff > 0 && predDiffA > 0) || (actualDiff < 0 && predDiffA < 0)) ? 1 : 0;
+    const hitB = isDirEligible && ((actualDiff > 0 && predDiffB > 0) || (actualDiff < 0 && predDiffB < 0)) ? 1 : 0;
+    if (isDirEligible) totalDirMatched++;
+
+    const existing = clusterMap.get(o.date) || { n: 0, dirN: 0, sumAbsDiff: 0, sumDirDiff: 0 };
+    existing.n += 1;
+    existing.sumAbsDiff += errB - errA;
+    if (isDirEligible) {
+      existing.dirN += 1;
+      existing.sumDirDiff += hitB - hitA;
+    }
+    clusterMap.set(o.date, existing);
+  }
+
+  const clusterDates = Array.from(clusterMap.keys()).sort();
+  const clusters = clusterDates.map((d) => clusterMap.get(d)!);
+  const rng = mulberry32(seed + 19);
+  const bootMaeDiffs: number[] = new Array(resamples);
+  const bootDirDiffs: number[] = new Array(resamples);
+
+  for (let r = 0; r < resamples; r++) {
+    let sN = 0;
+    let sDirN = 0;
+    let sMaeDiff = 0;
+    let sDirDiff = 0;
+    for (let k = 0; k < clusters.length; k++) {
+      const c = clusters[Math.floor(rng() * clusters.length)];
+      sN += c.n;
+      sDirN += c.dirN;
+      sMaeDiff += c.sumAbsDiff;
+      sDirDiff += c.sumDirDiff;
+    }
+    bootMaeDiffs[r] = sN > 0 ? sMaeDiff / sN : 0;
+    bootDirDiffs[r] = sDirN > 0 ? (sDirDiff / sDirN) * 100 : 0;
+  }
+  bootMaeDiffs.sort((a, b) => a - b);
+  bootDirDiffs.sort((a, b) => a - b);
+
+  const ablationCurrencies = new Set(obs.map((o) => inferCurrencyFromTicker(o.ticker)));
+  const ablationIsMixed = ablationCurrencies.size > 1;
+  const ablationCurrency = ablationCurrencies.size === 1 ? Array.from(ablationCurrencies)[0] : 'MIXED';
+
+  const maeDiffCI95: [number, number] | null = ablationIsMixed
+    ? null
+    : [
+        Number(linearQuantile(bootMaeDiffs, 0.025).toFixed(4)),
+        Number(linearQuantile(bootMaeDiffs, 0.975).toFixed(4))
+      ];
+  const directionalAccuracyDiffCI95: [number, number] | null =
+    totalDirMatched > 0
+      ? [
+          Number(linearQuantile(bootDirDiffs, 0.025).toFixed(2)),
+          Number(linearQuantile(bootDirDiffs, 0.975).toFixed(2))
+        ]
+      : null;
+
+  const maeDiff =
+    !ablationIsMixed && pricePlusSentiment.mae != null && priceOnly.mae != null
+      ? Number((pricePlusSentiment.mae - priceOnly.mae).toFixed(4))
+      : null;
+  const priceAccuracyDiffPct = Number((pricePlusSentiment.priceAccuracy - priceOnly.priceAccuracy).toFixed(4));
+  const maeSkillDiff = Number(
+    ((pricePlusSentiment.maeSkillVsNaive ?? 0) - (priceOnly.maeSkillVsNaive ?? 0)).toFixed(6)
+  );
+  const directionalAccuracyDiffPp =
+    pricePlusSentiment.directionalAccuracy != null && priceOnly.directionalAccuracy != null
+      ? Number((pricePlusSentiment.directionalAccuracy - priceOnly.directionalAccuracy).toFixed(2))
+      : null;
+  const conformalCoverageDiffPp = Number(
+    (pricePlusSentiment.conformalCoverage - priceOnly.conformalCoverage).toFixed(2)
+  );
+
+  const maeImprovedSignificantly = maeDiffCI95 !== null && maeDiffCI95[1] < 0;
+  const dirImprovedSignificantly = directionalAccuracyDiffCI95 !== null && directionalAccuracyDiffCI95[0] > 0;
+  const statisticallySignificantImprovement = maeImprovedSignificantly || dirImprovedSignificantly;
+
+  return {
+    ablationCurrency,
+    priceOnly,
+    pricePlusSentiment,
+    maeDiffCI95,
+    directionalAccuracyDiffCI95,
+    pairedDiff: {
+      currency: ablationCurrency,
+      priceAccuracyDiffPct,
+      maeSkillDiff,
+      maeDiff,
+      maeDiffCI95,
+      directionalAccuracyDiffPp,
+      directionalAccuracyDiffCI95,
+      conformalCoverageDiffPp,
+      statisticallySignificantImprovement
+    }
+  };
+}
+
+const LANGUAGE_GROUP_LABELS: Record<string, string> = {
+  en: 'English (FinBERT / en)',
+  non_en: 'Non-English Multilingual Combined',
+  de: 'German (de)',
+  fr: 'French (fr)',
+  es: 'Spanish (es)',
+  pt: 'Portuguese (pt)',
+  it: 'Italian (it)',
+  ja: 'Japanese (ja)',
+  zh: 'Chinese (zh)',
+  hi: 'Hindi (hi)',
+  ar: 'Arabic (ar)',
+  id: 'Indonesian (id)',
+  ms: 'Malay (ms)',
+  mixed: 'Mixed Languages (mixed)'
+};
+
+function buildLanguageGroupBreakdowns(
+  matchedObs: MatchedAblationObs[],
+  seed: number,
+  resamples: number,
+  overallAvailable: boolean,
+  overallMinSamples: number,
+  overallMinDates: number
+): Record<string, SentimentAblationLanguageGroupMetrics> | undefined {
+  if (matchedObs.length === 0) return undefined;
+
+  const groupBuckets = new Map<string, MatchedAblationObs[]>();
+  const nonEnObs: MatchedAblationObs[] = [];
+
+  for (const obs of matchedObs) {
+    const lang = (obs.language || 'en').trim().toLowerCase() || 'en';
+    const list = groupBuckets.get(lang) || [];
+    list.push(obs);
+    groupBuckets.set(lang, list);
+    if (lang !== 'en') {
+      nonEnObs.push(obs);
+    }
+  }
+
+  const groupEntries: Array<{ key: string; obs: MatchedAblationObs[] }> = [];
+  if (groupBuckets.has('en')) {
+    groupEntries.push({ key: 'en', obs: groupBuckets.get('en')! });
+  }
+  if (nonEnObs.length > 0) {
+    groupEntries.push({ key: 'non_en', obs: nonEnObs });
+  }
+  for (const lang of Array.from(groupBuckets.keys()).sort()) {
+    if (lang === 'en') continue;
+    groupEntries.push({ key: lang, obs: groupBuckets.get(lang)! });
+  }
+
+  const groupMinSamples = Math.min(overallMinSamples, 15);
+  const groupMinDates = Math.min(overallMinDates, 5);
+  const out: Record<string, SentimentAblationLanguageGroupMetrics> = {};
+
+  for (const entry of groupEntries) {
+    const gObs = entry.obs;
+    const gDates = new Set(gObs.map((o) => o.date)).size;
+    const gAssets = new Set(gObs.map((o) => o.ticker)).size;
+    const gCurrencies = new Set(gObs.map((o) => inferCurrencyFromTicker(o.ticker)));
+    const gCurrency = gCurrencies.size === 1 ? Array.from(gCurrencies)[0] : 'MIXED';
+    const languagesIncluded = Array.from(
+      new Set(gObs.map((o) => (o.language || 'en').trim().toLowerCase() || 'en'))
+    ).sort();
+    const label = LANGUAGE_GROUP_LABELS[entry.key] || `Language (${entry.key})`;
+
+    if (!overallAvailable || gObs.length < groupMinSamples || gDates < groupMinDates) {
+      const reason = !overallAvailable
+        ? `Overall paired ablation requires >= ${overallMinDates} matched dates (currently ${new Set(matchedObs.map((o) => o.date)).size}).`
+        : `Insufficient matched data in group "${entry.key}": ${gObs.length} sample(s) across ${gDates} date(s); minimum ${groupMinSamples} samples across ${groupMinDates} dates required.`;
+      out[entry.key] = {
+        languageGroup: entry.key,
+        label,
+        languagesIncluded,
+        available: false,
+        reason,
+        currency: gCurrency,
+        minRequiredSamples: groupMinSamples,
+        minRequiredDates: groupMinDates,
+        matchedSamples: gObs.length,
+        matchedDates: gDates,
+        matchedAssetsCount: gAssets
+      };
+      continue;
+    }
+
+    const stats = computePairedAblationStats(gObs, seed + entry.key.charCodeAt(0), resamples);
+    out[entry.key] = {
+      languageGroup: entry.key,
+      label,
+      languagesIncluded,
+      available: true,
+      currency: stats.ablationCurrency,
+      minRequiredSamples: groupMinSamples,
+      minRequiredDates: groupMinDates,
+      matchedSamples: gObs.length,
+      matchedDates: gDates,
+      matchedAssetsCount: gAssets,
+      priceOnly: stats.priceOnly,
+      pricePlusSentiment: stats.pricePlusSentiment,
+      pairedDiff: stats.pairedDiff
+    };
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function buildRegionBreakdowns(
+  matchedObs: MatchedAblationObs[],
+  seed: number,
+  resamples: number,
+  overallAvailable: boolean,
+  overallMinSamples: number,
+  overallMinDates: number
+): Record<string, SentimentAblationLanguageGroupMetrics> | undefined {
+  if (matchedObs.length === 0) return undefined;
+
+  const regionBuckets = new Map<string, MatchedAblationObs[]>();
+  for (const obs of matchedObs) {
+    const reg = obs.region || 'Other';
+    const list = regionBuckets.get(reg) || [];
+    list.push(obs);
+    regionBuckets.set(reg, list);
+  }
+
+  const groupMinSamples = Math.min(overallMinSamples, 15);
+  const groupMinDates = Math.min(overallMinDates, 5);
+  const out: Record<string, SentimentAblationLanguageGroupMetrics> = {};
+
+  for (const regionKey of Array.from(regionBuckets.keys()).sort()) {
+    const rObs = regionBuckets.get(regionKey)!;
+    const rDates = new Set(rObs.map((o) => o.date)).size;
+    const rAssets = new Set(rObs.map((o) => o.ticker)).size;
+    const rCurrencies = new Set(rObs.map((o) => inferCurrencyFromTicker(o.ticker)));
+    const rCurrency = rCurrencies.size === 1 ? Array.from(rCurrencies)[0] : 'MIXED';
+    const languagesIncluded = Array.from(
+      new Set(rObs.map((o) => (o.language || 'en').trim().toLowerCase() || 'en'))
+    ).sort();
+
+    if (!overallAvailable || rObs.length < groupMinSamples || rDates < groupMinDates) {
+      const reason = !overallAvailable
+        ? `Overall paired ablation requires >= ${overallMinDates} matched dates (currently ${new Set(matchedObs.map((o) => o.date)).size}).`
+        : `Insufficient matched data in region "${regionKey}": ${rObs.length} sample(s) across ${rDates} date(s); minimum ${groupMinSamples} samples across ${groupMinDates} dates required.`;
+      out[regionKey] = {
+        languageGroup: regionKey,
+        label: regionKey,
+        languagesIncluded,
+        available: false,
+        reason,
+        currency: rCurrency,
+        minRequiredSamples: groupMinSamples,
+        minRequiredDates: groupMinDates,
+        matchedSamples: rObs.length,
+        matchedDates: rDates,
+        matchedAssetsCount: rAssets
+      };
+      continue;
+    }
+
+    const stats = computePairedAblationStats(rObs, seed + regionKey.charCodeAt(0) + 17, resamples);
+    out[regionKey] = {
+      languageGroup: regionKey,
+      label: regionKey,
+      languagesIncluded,
+      available: true,
+      currency: stats.ablationCurrency,
+      minRequiredSamples: groupMinSamples,
+      minRequiredDates: groupMinDates,
+      matchedSamples: rObs.length,
+      matchedDates: rDates,
+      matchedAssetsCount: rAssets,
+      priceOnly: stats.priceOnly,
+      pricePlusSentiment: stats.pricePlusSentiment,
+      pairedDiff: stats.pairedDiff
+    };
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Paired Walk-Forward Ablation Evaluator (Task 4):
  * Compares Arm (a) Price-Only (24 factors) vs Arm (b) Price + Causal Sentiment (28 factors)
@@ -1387,12 +1709,15 @@ export function evaluateSentimentAblationOnSeries(
     ticker: string;
     bars: ComputedBar[];
     sentimentRecords: DailySentimentRecord[];
+    country?: string;
+    exchange?: string;
   }>,
   options?: {
     minMatchedSamples?: number;
     minMatchedDates?: number;
     resamples?: number;
     seed?: number;
+    tickerMetaLookup?: Map<string, UniverseTickerMeta>;
   }
 ): SentimentAblationResult {
   const minRequiredSamples = options?.minMatchedSamples ?? ABLATION_MIN_MATCHED_SAMPLES;
@@ -1407,6 +1732,10 @@ export function evaluateSentimentAblationOnSeries(
     const bars = asset.bars;
     const records = asset.sentimentRecords;
     if (!bars || bars.length < MIN_CONFORMAL_BARS || !records || records.length === 0) continue;
+    const meta = options?.tickerMetaLookup?.get(asset.ticker.toUpperCase());
+    const resolvedCountry =
+      asset.country || meta?.country || resolveExchangeMicInfo(asset.ticker, asset.exchange || meta?.exchange).country;
+    const assetRegion = getRegionForCountry(resolvedCountry);
 
     const n = bars.length;
     const testSize = n >= 260
@@ -1512,9 +1841,12 @@ export function evaluateSentimentAblationOnSeries(
         const blendedVol = getVol(i - 1);
         const bandA = qNormA * prevClose * blendedVol;
         const bandB = qNormB * prevClose * blendedVol;
+        const activeLanguage = resolveActiveSentimentLanguageAtBar(bars, alignedRecords, i - 1);
         matchedObs.push({
           ticker: asset.ticker,
           date: bars[i].date,
+          language: activeLanguage,
+          region: assetRegion,
           actual,
           prevClose,
           rawPredA,
@@ -1536,6 +1868,22 @@ export function evaluateSentimentAblationOnSeries(
   const matchedAssetsCount = new Set(matchedObs.map((o) => o.ticker)).size;
 
   if (matchedSamples < minRequiredSamples || matchedDates < minRequiredDates) {
+    const byLanguageGroup = buildLanguageGroupBreakdowns(
+      matchedObs,
+      seed,
+      resamples,
+      false,
+      minRequiredSamples,
+      minRequiredDates
+    );
+    const byRegion = buildRegionBreakdowns(
+      matchedObs,
+      seed,
+      resamples,
+      false,
+      minRequiredSamples,
+      minRequiredDates
+    );
     const reason =
       `Insufficient historical daily sentiment overlapping out-of-sample test bars: collected ${matchedSamples} matched observation(s) across ${matchedDates} trading date(s) and ${matchedAssetsCount} asset(s); minimum ${minRequiredSamples} samples across ${minRequiredDates} dates required for paired ablation.`;
     return {
@@ -1548,103 +1896,38 @@ export function evaluateSentimentAblationOnSeries(
       matchedAssetsCount,
       bootstrapResamples: resamples,
       bootstrapSeed: seed,
+      ...(byLanguageGroup ? { byLanguageGroup } : {}),
+      ...(byRegion ? { byRegion } : {}),
       interpretationNote: reason,
       evaluatedAt: nowIso
     };
   }
 
-  const priceOnly = summarizeAblationArm('Price-Only (24 Factors)', matchedObs, seed, resamples);
-  const pricePlusSentiment = summarizeAblationArm('Price + Causal Sentiment (28 Factors)', matchedObs, seed, resamples);
+  const {
+    ablationCurrency,
+    priceOnly,
+    pricePlusSentiment,
+    maeDiffCI95,
+    directionalAccuracyDiffCI95,
+    pairedDiff
+  } = computePairedAblationStats(matchedObs, seed, resamples);
 
-  // Paired date-clustered bootstrap for (Arm B - Arm A) differences
-  const clusterMap = new Map<
-    string,
-    { n: number; dirN: number; sumAbsDiff: number; sumDirDiff: number }
-  >();
-  let totalDirMatched = 0;
-  for (const o of matchedObs) {
-    const errA = Math.abs(o.actual - o.predA);
-    const errB = Math.abs(o.actual - o.predB);
-    const actualDiff = o.actual - o.prevClose;
-    const predDiffA = o.rawPredA - o.prevClose;
-    const predDiffB = o.rawPredB - o.prevClose;
-    const isDirEligible = actualDiff !== 0 && predDiffA !== 0 && predDiffB !== 0;
-    const hitA = isDirEligible && ((actualDiff > 0 && predDiffA > 0) || (actualDiff < 0 && predDiffA < 0)) ? 1 : 0;
-    const hitB = isDirEligible && ((actualDiff > 0 && predDiffB > 0) || (actualDiff < 0 && predDiffB < 0)) ? 1 : 0;
-    if (isDirEligible) totalDirMatched++;
-
-    const existing = clusterMap.get(o.date) || { n: 0, dirN: 0, sumAbsDiff: 0, sumDirDiff: 0 };
-    existing.n += 1;
-    existing.sumAbsDiff += errB - errA;
-    if (isDirEligible) {
-      existing.dirN += 1;
-      existing.sumDirDiff += hitB - hitA;
-    }
-    clusterMap.set(o.date, existing);
-  }
-
-  const clusterDates = Array.from(clusterMap.keys()).sort();
-  const clusters = clusterDates.map((d) => clusterMap.get(d)!);
-  const rng = mulberry32(seed + 19);
-  const bootMaeDiffs: number[] = new Array(resamples);
-  const bootDirDiffs: number[] = new Array(resamples);
-
-  for (let r = 0; r < resamples; r++) {
-    let sN = 0;
-    let sDirN = 0;
-    let sMaeDiff = 0;
-    let sDirDiff = 0;
-    for (let k = 0; k < clusters.length; k++) {
-      const c = clusters[Math.floor(rng() * clusters.length)];
-      sN += c.n;
-      sDirN += c.dirN;
-      sMaeDiff += c.sumAbsDiff;
-      sDirDiff += c.sumDirDiff;
-    }
-    bootMaeDiffs[r] = sN > 0 ? sMaeDiff / sN : 0;
-    bootDirDiffs[r] = sDirN > 0 ? (sDirDiff / sDirN) * 100 : 0;
-  }
-  bootMaeDiffs.sort((a, b) => a - b);
-  bootDirDiffs.sort((a, b) => a - b);
-
-  const ablationCurrencies = new Set(matchedObs.map((o) => inferCurrencyFromTicker(o.ticker)));
-  const ablationIsMixed = ablationCurrencies.size > 1;
-  const ablationCurrency = ablationCurrencies.size === 1 ? Array.from(ablationCurrencies)[0] : 'MIXED';
-
-  const maeDiffCI95: [number, number] | null = ablationIsMixed
-    ? null
-    : [
-        Number(linearQuantile(bootMaeDiffs, 0.025).toFixed(4)),
-        Number(linearQuantile(bootMaeDiffs, 0.975).toFixed(4))
-      ];
-  const directionalAccuracyDiffCI95: [number, number] | null =
-    totalDirMatched > 0
-      ? [
-          Number(linearQuantile(bootDirDiffs, 0.025).toFixed(2)),
-          Number(linearQuantile(bootDirDiffs, 0.975).toFixed(2))
-        ]
-      : null;
-
-  const maeDiff =
-    !ablationIsMixed && pricePlusSentiment.mae != null && priceOnly.mae != null
-      ? Number((pricePlusSentiment.mae - priceOnly.mae).toFixed(4))
-      : null;
-  const priceAccuracyDiffPct = Number((pricePlusSentiment.priceAccuracy - priceOnly.priceAccuracy).toFixed(4));
-  const maeSkillDiff = Number(
-    ((pricePlusSentiment.maeSkillVsNaive ?? 0) - (priceOnly.maeSkillVsNaive ?? 0)).toFixed(6)
+  const byLanguageGroup = buildLanguageGroupBreakdowns(
+    matchedObs,
+    seed,
+    resamples,
+    true,
+    minRequiredSamples,
+    minRequiredDates
   );
-  const directionalAccuracyDiffPp =
-    pricePlusSentiment.directionalAccuracy != null && priceOnly.directionalAccuracy != null
-      ? Number((pricePlusSentiment.directionalAccuracy - priceOnly.directionalAccuracy).toFixed(2))
-      : null;
-  const conformalCoverageDiffPp = Number(
-    (pricePlusSentiment.conformalCoverage - priceOnly.conformalCoverage).toFixed(2)
+  const byRegion = buildRegionBreakdowns(
+    matchedObs,
+    seed,
+    resamples,
+    true,
+    minRequiredSamples,
+    minRequiredDates
   );
-
-  // Only claim statistical improvement when paired 95% CI strictly excludes 0 in the favorable direction
-  const maeImprovedSignificantly = maeDiffCI95 !== null && maeDiffCI95[1] < 0;
-  const dirImprovedSignificantly = directionalAccuracyDiffCI95 !== null && directionalAccuracyDiffCI95[0] > 0;
-  const statisticallySignificantImprovement = maeImprovedSignificantly || dirImprovedSignificantly;
 
   const maeNote =
     maeDiffCI95 !== null
@@ -1654,7 +1937,7 @@ export function evaluateSentimentAblationOnSeries(
     directionalAccuracyDiffCI95 !== null
       ? `[${directionalAccuracyDiffCI95[0]}, ${directionalAccuracyDiffCI95[1]}]pp`
       : 'n/a (all flat)';
-  const interpretationNote = statisticallySignificantImprovement
+  const interpretationNote = pairedDiff.statisticallySignificantImprovement
     ? `Adding strictly causal FinBERT/lexicon daily sentiment yielded a statistically significant improvement (paired 95% CI excludes 0: ${maeNote}, ΔDirAcc ${dirNote} across ${matchedSamples} matched observations).`
     : `No statistically significant improvement over price-only baseline: paired 95% bootstrap confidence intervals cross zero (${maeNote}, ΔDirAcc 95% CI ${dirNote} across ${matchedSamples} matched observations).`;
 
@@ -1670,17 +1953,9 @@ export function evaluateSentimentAblationOnSeries(
     bootstrapSeed: seed,
     priceOnly,
     pricePlusSentiment,
-    pairedDiff: {
-      currency: ablationCurrency,
-      priceAccuracyDiffPct,
-      maeSkillDiff,
-      maeDiff,
-      maeDiffCI95,
-      directionalAccuracyDiffPp,
-      directionalAccuracyDiffCI95,
-      conformalCoverageDiffPp,
-      statisticallySignificantImprovement
-    },
+    pairedDiff,
+    ...(byLanguageGroup ? { byLanguageGroup } : {}),
+    ...(byRegion ? { byRegion } : {}),
     interpretationNote,
     evaluatedAt: nowIso
   };
@@ -2072,6 +2347,7 @@ export async function runAggregateModelEvaluation(
     includeBreakdowns?: boolean;
     minBreakdownAssets?: number;
     includeCalendarValidation?: boolean;
+    minAblationMatchedDates?: number;
   }
 ): Promise<ModelEvaluation | UnavailableEvaluation> {
   const universeMode: 'catalog' | 'ticker_master' = options?.universeMode ?? 'catalog';
@@ -2748,8 +3024,15 @@ export async function runAggregateModelEvaluation(
   aggregatedFeatureImportance.sort((a, b) => b.importance - a.importance);
 
   let sentimentAblation: SentimentAblationResult | undefined;
+  let lagAnalysis: LagAnalysisResult | undefined;
   if (options?.sentimentByTicker) {
-    const ablationInputs: Array<{ ticker: string; bars: ComputedBar[]; sentimentRecords: DailySentimentRecord[] }> = [];
+    const ablationInputs: Array<{
+      ticker: string;
+      bars: ComputedBar[];
+      sentimentRecords: DailySentimentRecord[];
+      country?: string;
+      exchange?: string;
+    }> = [];
     for (const e of evaluations) {
       const sentRecs = options.sentimentByTicker.get(e.ticker.toUpperCase()) || [];
       if (sentRecs.length === 0) continue;
@@ -2765,11 +3048,26 @@ export async function runAggregateModelEvaluation(
         }
       }
       if (bars) {
-        ablationInputs.push({ ticker: e.ticker, bars, sentimentRecords: sentRecs });
+        const meta = options.tickerMetaLookup?.get(e.ticker.toUpperCase());
+        ablationInputs.push({
+          ticker: e.ticker,
+          bars,
+          sentimentRecords: sentRecs,
+          ...(meta?.country ? { country: meta.country } : {}),
+          ...(meta?.exchange ? { exchange: meta.exchange } : {})
+        });
         await yieldToEventLoop();
       }
     }
-    sentimentAblation = evaluateSentimentAblationOnSeries(ablationInputs);
+    sentimentAblation = evaluateSentimentAblationOnSeries(ablationInputs, {
+      minMatchedDates:
+        options.minAblationMatchedDates ??
+        (universeMode === 'ticker_master'
+          ? ABLATION_UNIVERSE_MIN_MATCHED_DATES
+          : ABLATION_MIN_MATCHED_DATES),
+      tickerMetaLookup: options.tickerMetaLookup
+    });
+    lagAnalysis = computePooledLagAnalysis(ablationInputs);
   }
 
   const breakdowns = includeBreakdowns
@@ -2834,6 +3132,7 @@ export async function runAggregateModelEvaluation(
     shortTestWindowTickers,
     ...(calendarValidation ? { calendarValidation } : {}),
     ...(sentimentAblation ? { sentimentAblation } : {}),
+    ...(lagAnalysis ? { lagAnalysis } : {}),
     ...(breakdowns
       ? {
           minBreakdownAssets: breakdowns.minBreakdownAssets,
@@ -2946,7 +3245,8 @@ export function buildModelAuditPayload(
       ...(evaluation.minTestPredictionsThreshold !== undefined ? { minTestPredictionsThreshold: evaluation.minTestPredictionsThreshold } : {}),
       ...(evaluation.shortTestWindowTickers ? { shortTestWindowTickers: evaluation.shortTestWindowTickers } : {}),
       ...(evaluation.delistedStratum ? { delistedStratum: evaluation.delistedStratum } : {}),
-      ...(evaluation.sentimentAblation ? { sentimentAblation: evaluation.sentimentAblation } : {})
+      ...(evaluation.sentimentAblation ? { sentimentAblation: evaluation.sentimentAblation } : {}),
+      ...(evaluation.lagAnalysis ? { lagAnalysis: evaluation.lagAnalysis } : {})
     };
   }
 

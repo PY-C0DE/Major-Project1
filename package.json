@@ -13,6 +13,9 @@
     "test": "NODE_ENV=test tsx --test tests/*.test.ts",
     "audit": "tsx scripts/runAudit.ts",
     "backfill:sentiment": "tsx scripts/backfillSentiment.ts",
+    "sentiment:collect": "tsx scripts/collectUniverseSentiment.ts",
+    "news:universe": "tsx scripts/collectUniverseSentiment.ts",
+    "sentiment:report": "tsx scripts/reportSentimentCoverage.ts",
     "db:import-json": "tsx scripts/importJsonToDb.ts",
     "db:import-tickers": "tsx scripts/importTickers.ts"
   },

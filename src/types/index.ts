@@ -423,6 +423,33 @@ export interface SentimentAblationArmMetrics {
   directionalEligibleSamples?: number;
 }
 
+export interface SentimentAblationLanguageGroupMetrics {
+  languageGroup: string;
+  label: string;
+  languagesIncluded: string[];
+  available: boolean;
+  reason?: string;
+  currency?: string;
+  minRequiredSamples: number;
+  minRequiredDates: number;
+  matchedSamples: number;
+  matchedDates: number;
+  matchedAssetsCount: number;
+  priceOnly?: SentimentAblationArmMetrics;
+  pricePlusSentiment?: SentimentAblationArmMetrics;
+  pairedDiff?: {
+    currency?: string;
+    priceAccuracyDiffPct: number;
+    maeSkillDiff: number;
+    maeDiff: number | null;
+    maeDiffCI95: [number, number] | null;
+    directionalAccuracyDiffPp: number | null;
+    directionalAccuracyDiffCI95: [number, number] | null;
+    conformalCoverageDiffPp: number;
+    statisticallySignificantImprovement: boolean;
+  };
+}
+
 export interface SentimentAblationResult {
   available: boolean;
   reason?: string;
@@ -447,6 +474,8 @@ export interface SentimentAblationResult {
     conformalCoverageDiffPp: number;
     statisticallySignificantImprovement: boolean;
   };
+  byLanguageGroup?: Record<string, SentimentAblationLanguageGroupMetrics>;
+  byRegion?: Record<string, SentimentAblationLanguageGroupMetrics>;
   interpretationNote: string;
   evaluatedAt: string;
 }
@@ -660,6 +689,7 @@ export interface ModelEvaluation {
   isAllAssets?: boolean;
   featureImportance?: ModelFeatureImportance[];
   sentimentAblation?: SentimentAblationResult;
+  lagAnalysis?: LagAnalysisResult;
   universeMode?: 'catalog' | 'ticker_master';
   minBreakdownAssets?: number;
   countryBreakdowns?: Record<string, UniverseBreakdownMetrics>;
@@ -861,9 +891,10 @@ export interface ModelAuditResponse {
   shortTestWindowTickers?: Array<{ ticker: string; samples: number; exchange?: string; country?: string }>;
   delistedStratum?: DelistedStratumReport;
   sentimentAblation?: SentimentAblationResult;
+  lagAnalysis?: LagAnalysisResult;
 }
 
-export type BackgroundJobType = 'audit' | 'backfill' | 'refit' | 'ticker_refresh';
+export type BackgroundJobType = 'audit' | 'backfill' | 'refit' | 'ticker_refresh' | 'universe_sentiment';
 export type BackgroundJobStatus = 'queued' | 'running' | 'completed' | 'failed';
 
 export interface BackgroundJobRecord {

@@ -31,6 +31,7 @@ import {
   isModelEvaluationAvailable
 } from '../math/evaluation';
 import { collectAndPersistLiveSentimentForTicker } from '../math/nlpEngine';
+import { collectDailyUniverseSentiment } from '../services/universeSentimentCollector';
 import { getHistoricalDataWithSource } from '../services/stockService';
 import { db } from '../store/db';
 import { emitStructuredLog } from '../middleware/logger';
@@ -236,6 +237,36 @@ async function defaultTickerRefreshHandler(
   };
 }
 
+async function defaultUniverseSentimentHandler(
+  payload: Record<string, unknown>,
+  ctx: JobExecutionContext
+): Promise<unknown> {
+  const perExchange = typeof payload.perExchange === 'number' ? payload.perExchange : undefined;
+  const seed = typeof payload.seed === 'number' ? payload.seed : undefined;
+  const limit = typeof payload.limit === 'number' ? payload.limit : undefined;
+  const concurrency = typeof payload.concurrency === 'number' ? payload.concurrency : undefined;
+  const maxArticlesPerTicker = typeof payload.maxArticles === 'number' ? payload.maxArticles : undefined;
+
+  ctx.updateProgress(0, 1, 'Starting daily stratified universe sentiment sweep (noBackfill=true)');
+  const summary = await collectDailyUniverseSentiment({
+    perExchange,
+    seed,
+    limit,
+    concurrency,
+    maxArticlesPerTicker,
+    logProgress: false,
+    onProgress: (completed, total, message) => {
+      ctx.updateProgress(completed, total, message);
+    }
+  });
+  ctx.updateProgress(
+    summary.tickersProcessed || 1,
+    summary.universeSize || 1,
+    `Completed universe sentiment sweep: ${summary.recordsProduced} records (${summary.inserted} inserted, ${summary.updatedToday} updatedToday)`
+  );
+  return summary;
+}
+
 export interface BackgroundJobQueueOptions {
   concurrency?: number;
   maxHistory?: number;
@@ -288,7 +319,8 @@ export class BackgroundJobQueue implements JobQueueDriver {
       audit: options.handlers?.audit ?? defaultAuditHandler,
       backfill: options.handlers?.backfill ?? defaultBackfillHandler,
       refit: options.handlers?.refit ?? defaultRefitHandler,
-      ticker_refresh: options.handlers?.ticker_refresh ?? defaultTickerRefreshHandler
+      ticker_refresh: options.handlers?.ticker_refresh ?? defaultTickerRefreshHandler,
+      universe_sentiment: options.handlers?.universe_sentiment ?? defaultUniverseSentimentHandler
     };
 
     if (options.warnOnFallback) {
@@ -594,7 +626,8 @@ export class BullMQJobQueue implements JobQueueDriver {
       audit: options.handlers?.audit ?? defaultAuditHandler,
       backfill: options.handlers?.backfill ?? defaultBackfillHandler,
       refit: options.handlers?.refit ?? defaultRefitHandler,
-      ticker_refresh: options.handlers?.ticker_refresh ?? defaultTickerRefreshHandler
+      ticker_refresh: options.handlers?.ticker_refresh ?? defaultTickerRefreshHandler,
+      universe_sentiment: options.handlers?.universe_sentiment ?? defaultUniverseSentimentHandler
     };
 
     this.queueConnection = new Redis(options.redisUrl, { maxRetriesPerRequest: null });

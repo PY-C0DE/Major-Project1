@@ -923,6 +923,11 @@ describe('Step 4 — Exchange Calendars, Holidays, DST Transitions & Exchange-Lo
     for (const [ticker, hint, expected] of sampleMappings) {
       assert.equal(mapTickerToTwelveDataSymbol(ticker, hint), expected, `MIC mapping mismatch for ${ticker}`);
     }
+    // Edge-case transformations: TSX preferred series and short numeric HK/KR zero-padding
+    assert.equal(mapTickerToTwelveDataSymbol('ALA-PG.TO'), 'ALA.PR.G:TSX');
+    assert.equal(mapTickerToTwelveDataSymbol('700.HK'), '0700:HKEX');
+    assert.equal(mapTickerToTwelveDataSymbol('5930.KS'), '005930:KRX');
+    assert.equal(mapTickerToTwelveDataSymbol('35720.KQ'), '035720:KRX');
 
     // Verify fallback never masks itself as 'twelvedata': logs warning, sets fallbackFrom='twelvedata', provider=actualProvider
     const sampleBars = makeLiveTradingSeries(180, '2025-10-01', 4);

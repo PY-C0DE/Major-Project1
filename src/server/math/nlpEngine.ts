@@ -6,8 +6,13 @@
 
 import { NewsItem, ClassifiedFinancialEvent, SentimentSource, DailySentimentRecord } from '../../types';
 import { fetchLiveNewsForTicker, RawLiveArticle } from '../services/liveNewsService';
+import { stripExchangeSuffix } from '../providers/marketDataProvider';
 import { analyzeKeywordSentiment, scoreHeadlinesWithFinbert } from './finbertSentiment';
-import { alignTimestampToTradingDate } from './exchangeCalendar';
+import {
+  alignTimestampToTradingDate,
+  getExchangeLocalDateTime,
+  resolveKnownExchangeCalendar
+} from './exchangeCalendar';
 import { db } from '../store/db';
 
 export { analyzeKeywordSentiment };
@@ -147,23 +152,35 @@ function summarizeModelVersion(items: Array<{ modelVersion?: string; sentimentSo
 export function buildDailySentimentRecordsFromLiveArticles(
   ticker: string,
   liveItems: NewsItem[],
-  options?: { exchange?: string; alignToTradingSession?: boolean; respectMarketClose?: boolean }
+  options?: {
+    exchange?: string;
+    alignToTradingSession?: boolean;
+    respectMarketClose?: boolean;
+    minTradingDate?: string;
+  }
 ): DailySentimentRecord[] {
   const byDate = new Map<string, NewsItem[]>();
   const upperTicker = ticker.trim().toUpperCase();
   const useExchangeCalendar = options?.alignToTradingSession !== false;
   const respectClose = options?.respectMarketClose !== false;
+  const knownCalendar = useExchangeCalendar
+    ? resolveKnownExchangeCalendar(upperTicker, options?.exchange)
+    : null;
+  const minDate = options?.minTradingDate?.slice(0, 10);
 
   for (const item of liveItems) {
     if (!item.isLive || !item.publishedAt) continue;
     if (item.sentimentSource === 'unsupported_language') continue;
     const parsed = new Date(item.publishedAt);
     if (isNaN(parsed.getTime())) continue;
-    const isoDate = useExchangeCalendar
-      ? alignTimestampToTradingDate(parsed, options?.exchange || upperTicker, {
+    const isoDate = knownCalendar
+      ? alignTimestampToTradingDate(parsed, knownCalendar.mic, {
           respectMarketClose: respectClose
         }).tradingDate
       : parsed.toISOString().slice(0, 10);
+    if (minDate && isoDate < minDate) {
+      continue;
+    }
     const list = byDate.get(isoDate) || [];
     list.push(item);
     byDate.set(isoDate, list);
@@ -194,7 +211,7 @@ export function buildDailySentimentRecordsFromLiveArticles(
  * Generate contextual news feed for a ticker (baseline synthetic fallback templates)
  */
 export function getNewsForTicker(ticker: string, companyName: string): NewsItem[] {
-  const cleanTicker = ticker.replace('.NS', '').replace('.BO', '');
+  const cleanTicker = stripExchangeSuffix(ticker);
   const now = Date.now();
 
   const templates = [
@@ -320,30 +337,115 @@ export async function scoreRawLiveArticles(
   });
 }
 
+export interface HeadlineLanguageScoringStats {
+  total: number;
+  scored: number;
+  lexiconFallback: number;
+  unsupportedSkipped: number;
+  bySentimentSource: Record<string, number>;
+}
+
+export interface HeadlineScoringSummary {
+  totalHeadlines: number;
+  scoredCount: number;
+  lexiconFallbackCount: number;
+  unsupportedSkippedCount: number;
+  byLanguage: Record<string, HeadlineLanguageScoringStats>;
+}
+
+export function summarizeHeadlineScoring(items: NewsItem[]): HeadlineScoringSummary {
+  const byLanguage: Record<string, HeadlineLanguageScoringStats> = {};
+  let totalHeadlines = 0;
+  let scoredCount = 0;
+  let lexiconFallbackCount = 0;
+  let unsupportedSkippedCount = 0;
+
+  for (const item of items || []) {
+    const lang = (item.language || 'und').trim().toLowerCase() || 'und';
+    const src = item.sentimentSource || 'lexicon';
+    if (!byLanguage[lang]) {
+      byLanguage[lang] = {
+        total: 0,
+        scored: 0,
+        lexiconFallback: 0,
+        unsupportedSkipped: 0,
+        bySentimentSource: {}
+      };
+    }
+    const bucket = byLanguage[lang];
+    bucket.total += 1;
+    bucket.bySentimentSource[src] = (bucket.bySentimentSource[src] || 0) + 1;
+    totalHeadlines += 1;
+
+    if (src === 'finbert' || src === 'multilingual-transformer') {
+      bucket.scored += 1;
+      scoredCount += 1;
+    } else if (src === 'lexicon' || src === 'multilingual-lexicon') {
+      bucket.lexiconFallback += 1;
+      lexiconFallbackCount += 1;
+    } else if (src === 'unsupported_language') {
+      bucket.unsupportedSkipped += 1;
+      unsupportedSkippedCount += 1;
+    }
+  }
+
+  return {
+    totalHeadlines,
+    scoredCount,
+    lexiconFallbackCount,
+    unsupportedSkippedCount,
+    byLanguage
+  };
+}
+
 /**
  * Fetches live articles for a ticker, scores them with FinBERT (or lexicon fallback),
  * persists daily credibility-weighted aggregates to JSON store without overwriting past days,
- * and returns the scored live NewsItems + store upsert summary.
+ * and returns the scored live NewsItems + store upsert summary + per-language headline scoring breakdown.
  */
 export async function collectAndPersistLiveSentimentForTicker(
   ticker: string,
   companyName: string,
-  options?: { bypassCache?: boolean; maxArticles?: number; persistToDisk?: boolean }
+  options?: {
+    bypassCache?: boolean;
+    maxArticles?: number;
+    persistToDisk?: boolean;
+    exchange?: string;
+    country?: string;
+    noBackfill?: boolean;
+    minTradingDate?: string;
+  }
 ): Promise<{
   liveNewsItems: NewsItem[];
   dailyRecords: DailySentimentRecord[];
   upsertStats: Awaited<ReturnType<typeof db.upsertDailySentiment>>;
+  headlineBreakdown: HeadlineScoringSummary;
 }> {
+  const cal = resolveKnownExchangeCalendar(ticker, options?.exchange);
+  const exchangeLocalToday = cal
+    ? getExchangeLocalDateTime(new Date(), cal.mic).dateStr
+    : new Date().toISOString().slice(0, 10);
+  const effectiveMinDate = options?.noBackfill
+    ? options.minTradingDate || exchangeLocalToday
+    : options?.minTradingDate;
+
   const rawLive = await fetchLiveNewsForTicker(ticker, companyName, {
     bypassCache: options?.bypassCache,
-    maxArticles: options?.maxArticles
+    maxArticles: options?.maxArticles,
+    country: options?.country,
+    exchange: options?.exchange
   });
   const liveNewsItems = await scoreRawLiveArticles(ticker, rawLive);
-  const dailyRecords = buildDailySentimentRecordsFromLiveArticles(ticker, liveNewsItems);
+  const headlineBreakdown = summarizeHeadlineScoring(liveNewsItems);
+  const dailyRecords = buildDailySentimentRecordsFromLiveArticles(ticker, liveNewsItems, {
+    exchange: options?.exchange,
+    minTradingDate: effectiveMinDate
+  });
   const upsertStats = await db.upsertDailySentiment(dailyRecords, {
+    todayDate: exchangeLocalToday,
     persist: options?.persistToDisk ?? true
   });
-  return { liveNewsItems, dailyRecords, upsertStats };
+  return { liveNewsItems, dailyRecords, upsertStats, headlineBreakdown };
 }
 
 /**
@@ -551,7 +653,7 @@ export function getClassifiedEventsForTicker(
   companyName: string,
   liveArticles?: NewsItem[]
 ): ClassifiedFinancialEvent[] {
-  const clean = ticker.replace('.NS', '').replace('.BO', '');
+  const clean = stripExchangeSuffix(ticker);
   const events: ClassifiedFinancialEvent[] = [];
 
   // 1. Extract classified events from real-time live news articles if available

@@ -50,9 +50,12 @@ Evaluated across **840 held-out financial sentences** (120 per language) from `K
 
 ## 4. Live Sentiment History Accumulation for Causal Ablation
 
-In live model audits (`npm run audit` and `npm run audit -- --universe`), the paired sentiment ablation (`sentimentAblation`) enforces strict walk-forward causality (`sentimentDate < predictionDate` aligned to the exchange trading calendar) and never backfills or fabricates historical sentiment.
+In live model audits (`npm run audit` and `npm run audit -- --universe`), the paired sentiment ablation (`sentimentAblation`) enforces strict walk-forward causality (`sentimentDate < predictionDate` aligned to the exchange trading calendar) and never backfills or fabricates historical sentiment. Daily news collection runs on a forward-only schedule via the repository background job queue (`universe_sentiment` in `src/server/jobs/jobQueue.ts`), never overwrites past trading dates, and omits zero-article days.
 
-- **Activation thresholds**:
-  - `minRequiredDates >= 10` distinct exchange-local trading dates with live news sentiment overlapping the out-of-sample evaluation test window.
-  - `minRequiredSamples >= 30` matched `(ticker, predictionDate)` pairs across evaluated assets.
-- Until scheduled daily sentiment collection accumulates at least **10 distinct trading days** overlapping the OOS test window (`>= 30` matched ticker-date pairs), `sentimentAblation.available` honestly reports `false` with the exact observed `matchedSamples` and `matchedDates` counts.
+- **Minimum activation threshold (Paired Ablation)**:
+  - At least **`30` matched `(ticker, predictionDate)` pairs** (`minRequiredSamples >= 30`) spanning at least **`10` distinct exchange-local trading dates** (`minRequiredDates >= 10`) overlapping each ticker's out-of-sample test window.
+- **Stable Stratified Universe Target**:
+  - At least **`60` or more overlapping trading days** (`minRequiredDates >= 60`) across the stratified global audit universe (`--universe`) so date-clustered bootstrap confidence intervals, per-language-group breakdowns, and per-region breakdowns reflect diverse macro regimes rather than a short calendar window.
+- **Pooled Lag Analysis Threshold**:
+  - Cross-ticker lag correlation (`k = -5..+5`, Benjamini-Hochberg & Bonferroni corrected) activates when at least **`30` paired `(ticker, date)` return-sentiment observations** exist across `>= 5` distinct dates.
+- Until those overlap thresholds are met, `sentimentAblation.available` and `lagAnalysis.available` remain `false` with the exact observed matched counts reported.

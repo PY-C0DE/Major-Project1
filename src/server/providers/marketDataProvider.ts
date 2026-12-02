@@ -1084,8 +1084,14 @@ export class YahooFinanceMarketDataProvider implements MarketDataProvider {
     }
 
     const fetchedAt = new Date().toISOString();
-    const cleanTicker = upper.replace(/\.(NS|BO)$/i, '');
-    const query = companyName && companyName.length > 2 ? companyName : cleanTicker;
+    const cleanTicker = stripExchangeSuffix(upper);
+    const trimmedName = companyName?.trim() || '';
+    const query =
+      trimmedName.length > 0 &&
+      trimmedName.toUpperCase() !== upper &&
+      trimmedName.toUpperCase() !== cleanTicker
+        ? trimmedName
+        : cleanTicker;
     const url = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=1&newsCount=${Math.max(8, maxArticles)}`;
 
     try {
@@ -1094,9 +1100,7 @@ export class YahooFinanceMarketDataProvider implements MarketDataProvider {
       const articles: RawLiveArticle[] = rawNews
         .map((item: any) => ({
           title: String(item.title || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
-          summary: String(
-            item.summary || `Live financial market coverage from ${item.publisher || 'Yahoo Finance'}`
-          )
+          summary: String(item.summary || '')
             .replace(/<[^>]+>/g, ' ')
             .replace(/\s+/g, ' ')
             .trim(),
@@ -1189,8 +1193,12 @@ export const TWELVE_DATA_MIC_CODE_BY_MIC: Record<string, string> = {
   XKOS: 'XKRX'
 };
 
-const YAHOO_EXCHANGE_SUFFIX_RE =
+export const YAHOO_EXCHANGE_SUFFIX_RE =
   /\.(NS|BO|L|DE|PA|AS|BR|LS|IR|VI|WA|IS|SW|CO|ST|OL|HE|MC|MI|T|HK|KS|KQ|TW|TO|AX|NZ|SI|KL|BK|SA|SS|SZ|JO|MX|JK)$/i;
+
+export function stripExchangeSuffix(ticker: string): string {
+  return ticker.trim().toUpperCase().replace(YAHOO_EXCHANGE_SUFFIX_RE, '');
+}
 
 export interface TwelveDataQueryParams {
   symbol: string;
@@ -1207,7 +1215,17 @@ export function mapTickerToTwelveDataParams(ticker: string, exchangeHint?: strin
   const tdExchange = TWELVE_DATA_EXCHANGE_BY_MIC[mic];
   // Twelve Data uses dots rather than hyphens for share classes & foreign boards
   // (e.g. BRK-B -> BRK.B, NOVO-B.CO -> NOVO.B, VOLV-B.ST -> VOLV.B, ADVANC-R.BK -> ADVANC.R)
-  const baseSymbol = upper.replace(YAHOO_EXCHANGE_SUFFIX_RE, '').replace(/-/g, '.');
+  // and `.PR.<SERIES>` for TSX preferred shares (e.g. ALA-PG.TO -> ALA.PR.G).
+  let stripped = stripExchangeSuffix(upper);
+  if (mic === 'XTSE') {
+    stripped = stripped.replace(/^([A-Z0-9]+)-P([A-Z])$/, '$1.PR.$2');
+  }
+  let baseSymbol = stripped.replace(/-/g, '.');
+  if (mic === 'XHKG' && /^\d{1,3}$/.test(baseSymbol)) {
+    baseSymbol = baseSymbol.padStart(4, '0');
+  } else if ((mic === 'XKRX' || mic === 'XKOS') && /^\d{1,5}$/.test(baseSymbol)) {
+    baseSymbol = baseSymbol.padStart(6, '0');
+  }
 
   if (tdExchange === undefined) {
     return {

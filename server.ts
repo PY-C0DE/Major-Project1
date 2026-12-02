@@ -57,6 +57,7 @@ import {
   buildAppBaseUrl,
   escapeHtml
 } from './src/server/services/mailService';
+import { startDailyUniverseSentimentScheduler } from './src/server/services/universeSentimentCollector';
 
 import {
   getStockQuote,
@@ -1602,18 +1603,20 @@ app.post(
   validateBody(createBackgroundJobSchema),
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { type, ticker, tickers, maxArticles } = req.body as {
-        type: 'audit' | 'backfill' | 'refit' | 'ticker_refresh';
+      const { type, ticker, tickers, maxArticles, limit } = req.body as {
+        type: 'audit' | 'backfill' | 'refit' | 'ticker_refresh' | 'universe_sentiment';
         ticker?: string;
         tickers?: string[];
         maxArticles?: number;
+        limit?: number;
       };
       const job = await jobQueue.enqueueAsync(
         type,
         {
           ...(ticker ? { ticker } : {}),
           ...(tickers ? { tickers } : {}),
-          ...(maxArticles ? { maxArticles } : {})
+          ...(maxArticles ? { maxArticles } : {}),
+          ...(limit ? { limit } : {})
         },
         req.user?.id
       );
@@ -2855,6 +2858,14 @@ export async function startServer() {
       getStockQuote('RELIANCE.NS').catch(() => {});
     }, 500);
     warmupTimer.unref();
+
+    // Forward-only daily news sentiment scheduler across the stratified global universe (never back-fills)
+    const schedulerStatus = startDailyUniverseSentimentScheduler();
+    if (schedulerStatus.started) {
+      console.log(
+        `[Universe Sentiment Scheduler] Active (interval=${Math.round(schedulerStatus.intervalMs / 3600000)}h, noBackfill=true).`
+      );
+    }
   });
 }
 
